@@ -32,3 +32,14 @@ dotnet publish src/REDELBE_LR_Sync_Extended/REDELBE_LR_Sync_Extended.csproj -c R
 
 ### For Users (Pre-built Update)
 Download `REDELBE_LR_Sync.exe` from the **Releases** tab and drop it into your `Dead or Alive 6 Last Round` game directory, overwriting the existing file from `REDELBE_LR_Alpha_152a_Title_Update_20261125`.
+
+---
+
+## Credits
+- **vagonumero13** — Original REDELBE (`REDELBE v3.0`) for Dead or Alive 6
+- **2023PerfectDark** — Original [REDELBE's Last Raikiri](https://github.com/2023PerfectDark/REDELBE-s-Last-Raikiri) (`REDELBE_LR`)
+- **umin135** — [KashiraModManager](https://github.com/umin135/KashiraModManager) (`Kashira.Core` RDB/DOK/DokPatch library)
+- **Chem-pro** — Fork maintainer & `REDELBE_LR_Sync_Extended` updates
+
+## License
+The `REDELBE_LR_Sync_Extended` additions in this fork are released under the [MIT License](LICENSE). Original upstream components (`REDELBE`, `REDELBE-s-Last-Raikiri`, and `KashiraModManager`) remain subject to their respective authors' rights.
