@@ -35,3 +35,8 @@ REDELBE_Research/backups/
 REDELBE_Research/test_assets/
 REDELBE_Research/test_tmp/
 REDELBE_Research/external/
+
+# .NET build outputs
+bin/
+obj/
+publish_win64/

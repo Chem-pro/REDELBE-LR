@@ -12,3 +12,23 @@ Tools used: ChatGPT Astra, REDELBE v3.0.
 
 
 Preview: https://youtu.be/Xx5AVRevxg0
+
+---
+
+## Fork Updates (`REDELBE_LR_Sync_Extended`)
+
+This fork adds an updated `REDELBE_LR_Sync.exe` under `src/` (built on .NET 8 with `Kashira.Core`) to support extended Layer2 materials and textures (`.dokpatch.json`, `newMaterials`, `ceTextures`, `matTextures`, and custom `.ktid`/`.g1t` material loading).
+
+### Source Layout
+- `src/REDELBE_LR_Sync_Extended/` — Extended `REDELBE_LR_Sync` implementation
+- `src/REDELBE_LR_Sync_Extended.Tests/` — xUnit test suite
+- `src/Kashira.Core/` — Shared RDB/DOK/DokPatch core library
+
+### Build & Test (.NET 8 SDK)
+```powershell
+dotnet test src/REDELBE_LR_Sync_Extended.Tests/REDELBE_LR_Sync_Extended.Tests.csproj
+dotnet publish src/REDELBE_LR_Sync_Extended/REDELBE_LR_Sync_Extended.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish_win64
+```
+
+### For Users (Pre-built Update)
+Download `REDELBE_LR_Sync.exe` from the **Releases** tab and drop it into your `Dead or Alive 6 Last Round` game directory, overwriting the existing file from `REDELBE_LR_Alpha_152a_Title_Update_20261125`.
