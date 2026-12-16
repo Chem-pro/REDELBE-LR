@@ -78,29 +78,38 @@ public sealed class LiveFdataReader : IDisposable
         var bakRdxPath = Path.Combine(gameDir, "_Kashira", "backup", "root.rdx");
         if (File.Exists(bakRdbPath) && File.Exists(bakRdxPath))
         {
-            var bakRdb = RdbFile.Load(bakRdbPath);
-            var bakRdx = RdxFile.Load(bakRdxPath);
-            var e = bakRdb.Find(fileKtid);
-            if (e is not null && bakRdx.Map.TryGetValue(e.FdataId, out var pkgHash))
+            try
             {
-                var fs = GetStream(RdxFile.FdataName(pkgHash));
-                if (fs is not null)
+                var bakRdb = RdbFile.Load(bakRdbPath);
+                var bakRdx = RdxFile.Load(bakRdxPath);
+                var e = bakRdb.Find(fileKtid);
+                if (e is not null && bakRdx.Map.TryGetValue(e.FdataId, out var pkgHash))
                 {
-                    fs.Seek(e.FdataOffset, SeekOrigin.Begin);
-                    const int idrkMinHeaderSize = 0x30;
-                    var head = new byte[idrkMinHeaderSize];
-                    if (fs.Read(head, 0, head.Length) == head.Length)
+                    var fs = GetStream(RdxFile.FdataName(pkgHash));
+                    if (fs is not null)
                     {
-                        long total = (long)BinaryPrimitives.ReadUInt64LittleEndian(head.AsSpan(0x08));
-                        if (total >= idrkMinHeaderSize && total <= int.MaxValue)
+                        fs.Seek(e.FdataOffset, SeekOrigin.Begin);
+                        const int idrkMinHeaderSize = 0x30;
+                        var head = new byte[idrkMinHeaderSize];
+                        if (fs.Read(head, 0, head.Length) == head.Length &&
+                            head.AsSpan(0, 8).SequenceEqual("IDRK0000"u8) &&
+                            BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(0x24)) == fileKtid)
                         {
-                            var block = new byte[total];
-                            fs.Seek(e.FdataOffset, SeekOrigin.Begin);
-                            if (fs.Read(block, 0, block.Length) == block.Length)
-                                return IdrkBlock.Extract(block, 0);
+                            long total = (long)BinaryPrimitives.ReadUInt64LittleEndian(head.AsSpan(0x08));
+                            if (total >= idrkMinHeaderSize && total <= int.MaxValue)
+                            {
+                                var block = new byte[total];
+                                fs.Seek(e.FdataOffset, SeekOrigin.Begin);
+                                if (fs.Read(block, 0, block.Length) == block.Length)
+                                    return IdrkBlock.Extract(block, 0);
+                            }
                         }
                     }
                 }
+            }
+            catch
+            {
+                // Stale or corrupted _Kashira backup after a game update; fall back to live fdata_package.
             }
         }
         return Extract(fileKtid);

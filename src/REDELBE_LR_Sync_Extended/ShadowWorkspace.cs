@@ -163,30 +163,55 @@ public static class ShadowWorkspace
                 if (iniSrc is not null)
                     File.Copy(iniSrc, Path.Combine(dstModDir, "mod.ini"), overwrite: true);
 
-                // Provide a clean <SLOT>.g1m so REDELBE_LR_Sync_Base allocates an isolated [PrivateModel] cleanly.
-                if (!string.IsNullOrEmpty(mod.Slot) && liveSingletons is not null && liveReader is not null)
+                // Provide clean <SLOT>.g1m files so REDELBE_LR_Sync_Base allocates isolated [PrivateModel] slots cleanly.
+                var targetSlots = mod.TargetSlots.Count > 0
+                    ? mod.TargetSlots
+                    : (!string.IsNullOrEmpty(mod.Slot) ? new[] { mod.Slot } : Array.Empty<string>());
+
+                if (targetSlots.Count > 0 && liveSingletons is not null && liveReader is not null)
                 {
-                    try
+                    foreach (var targetSlot in targetSlots)
                     {
-                        uint cosOid = liveSingletons.CostumeOid(mod.Slot);
-                        uint g1mFk = liveSingletons.ResolveAssets(cosOid).G1m;
-                        byte[]? g1mBytes = liveReader.Extract(g1mFk);
-                        if (g1mBytes is { Length: > 0 })
+                        bool stagedClean = false;
+                        try
                         {
-                            var charDir = Path.Combine(dstModDir, "Character");
-                            Directory.CreateDirectory(charDir);
-                            File.WriteAllBytes(Path.Combine(charDir, $"{mod.Slot}.g1m"), g1mBytes);
+                            uint cosOid = liveSingletons.CostumeOid(targetSlot);
+                            uint g1mFk = liveSingletons.ResolveAssets(cosOid).G1m;
+                            byte[]? g1mBytes = liveReader.Extract(g1mFk);
+                            if (g1mBytes is { Length: > 0 })
+                            {
+                                var charDir = Path.Combine(dstModDir, "Character");
+                                Directory.CreateDirectory(charDir);
+                                File.WriteAllBytes(Path.Combine(charDir, $"{targetSlot}.g1m"), g1mBytes);
+                                stagedClean = true;
+                            }
                         }
-                    }
-                    catch
-                    {
-                        // If slot is non-standard or missing from scndb, copy only existing safe files
-                        StageSafeSubset(mod, dstModDir);
+                        catch
+                        {
+                            // Slot non-standard or missing from scndb; fall back per-slot below.
+                        }
+
+                        if (!stagedClean)
+                            StageSafeSubsetForSlot(mod, targetSlot, dstModDir);
                     }
                 }
                 else
                 {
                     StageSafeSubset(mod, dstModDir);
+                }
+
+                // When an extended mod uses legacy named Material/*.g1t (e.g. _kids*) without DokPatch/.ktid
+                // (for instance a mod only needing .swg or [Face] work), stage named Material/*.g1t so
+                // REDELBE_LR_Sync_Base binds legacy texture donors natively.
+                bool hasDokOrKtid = mod.DokPatches.Count > 0 ||
+                                    mod.Files.Any(f => f.ExtensionLower.Equals(".ktid", StringComparison.OrdinalIgnoreCase));
+                if (!hasDokOrKtid)
+                {
+                    foreach (var f in mod.Files)
+                    {
+                        if (f.ExtensionLower == ".g1t" && !f.ExplicitHexId.HasValue && IsInMaterialDir(f.RelativePath))
+                            HardLinkOrCopy(f.FullPath, Path.Combine(dstModDir, f.RelativePath));
+                    }
                 }
             }
 
@@ -207,6 +232,29 @@ public static class ShadowWorkspace
                 HardLinkOrCopy(f.FullPath, Path.Combine(dstModDir, f.RelativePath));
         }
     }
+
+    private static void StageSafeSubsetForSlot(DiscoveredLayer2Mod mod, string slotName, string dstModDir)
+    {
+        bool anyMatched = false;
+        foreach (var f in mod.Files)
+        {
+            if (f.ExtensionLower is not (".g1m" or ".grp" or ".oidex"))
+                continue;
+            string stem = Path.GetFileNameWithoutExtension(f.FileName);
+            if (stem.Equals(slotName, StringComparison.OrdinalIgnoreCase))
+            {
+                HardLinkOrCopy(f.FullPath, Path.Combine(dstModDir, f.RelativePath));
+                anyMatched = true;
+            }
+        }
+
+        if (!anyMatched && mod.TargetSlots.Count <= 1)
+            StageSafeSubset(mod, dstModDir);
+    }
+
+    private static bool IsInMaterialDir(string relativePath) =>
+        relativePath.Contains($"Material{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ||
+        relativePath.Contains("Material/", StringComparison.OrdinalIgnoreCase);
 
     public static void TryDeleteDirectory(string path)
     {

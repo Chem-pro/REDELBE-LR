@@ -93,6 +93,8 @@ public static class RedelbeSetEditor
         var layer2Rows = ReadLayer2Catalog(Path.Combine(setDir, "layer2.tsv"));
         var privateModels = ReadPrivateModels(Path.Combine(setDir, "private_models.json"));
         var modQueues = new Dictionary<(string Slot, string Name), Queue<DiscoveredLayer2Mod>>();
+        var folderQueues = new Dictionary<(string Slot, string Folder), Queue<DiscoveredLayer2Mod>>();
+        var consumedMods = new HashSet<DiscoveredLayer2Mod>();
         foreach (var m in allMods)
         {
             var key = (m.Slot.ToUpperInvariant(), m.ModName);
@@ -102,6 +104,15 @@ public static class RedelbeSetEditor
                 modQueues[key] = q;
             }
             q.Enqueue(m);
+
+            string folderName = Path.GetFileName(m.FolderPath);
+            var fKey = (m.Slot.ToUpperInvariant(), folderName);
+            if (!folderQueues.TryGetValue(fKey, out var fq))
+            {
+                fq = new Queue<DiscoveredLayer2Mod>();
+                folderQueues[fKey] = fq;
+            }
+            fq.Enqueue(m);
         }
 
         foreach (var row in layer2Rows)
@@ -113,8 +124,16 @@ public static class RedelbeSetEditor
                 ? Layer2Scanner.ParseIni(genModIniPath)
                 : new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
 
+            string genType = (Layer2Scanner.GetIniValue(genIni, "General", "type") ?? "costume").Trim().Trim('"', '\'');
+            string[] genSections = genType.ToLowerInvariant() switch
+            {
+                "hair" => new[] { "Hair", "Costume", "Face" },
+                "face" => new[] { "Face", "Costume", "Hair" },
+                _ => new[] { "Costume", "Hair", "Face" },
+            };
+
             string genSlot = "";
-            foreach (var sec in new[] { "Costume", "Hair", "Face" })
+            foreach (var sec in genSections)
             {
                 var v = Layer2Scanner.GetIniValue(genIni, sec, "slot");
                 if (!string.IsNullOrWhiteSpace(v))
@@ -124,23 +143,43 @@ public static class RedelbeSetEditor
                 }
             }
 
-            if (!modQueues.TryGetValue((genSlot, row.ModName), out var queue) || queue.Count == 0)
-                continue;
-            var mod = queue.Dequeue();
-            if (!mod.NeedsExtendedSupport)
-                continue;
-
-            bool isIsolated = false;
-            string targetSlotName = genSlot;
-            if (privateModels.TryGetValue(row.ModNumber, out var pmInfo) &&
-                string.Equals(pmInfo.Status, "isolated", StringComparison.OrdinalIgnoreCase) &&
-                pmInfo.Models.TryGetValue(genSlot, out var workSlot))
+            DiscoveredLayer2Mod? mod = null;
+            if (modQueues.TryGetValue((genSlot, row.ModName), out var queue))
             {
-                isIsolated = true;
-                targetSlotName = workSlot;
+                while (queue.Count > 0 && mod is null)
+                {
+                    var cand = queue.Dequeue();
+                    if (consumedMods.Add(cand))
+                        mod = cand;
+                }
             }
 
-            ApplySingleExtendedMod(ctx, mod, row.ModNumber, genModDir, row.RelRedirectsPath, genSlot, targetSlotName, isIsolated);
+            if (mod is null && folderQueues.TryGetValue((genSlot, row.ModName), out var fQueue))
+            {
+                while (fQueue.Count > 0 && mod is null)
+                {
+                    var cand = fQueue.Dequeue();
+                    if (consumedMods.Add(cand))
+                        mod = cand;
+                }
+            }
+
+            if (mod is null || !mod.NeedsExtendedSupport)
+                continue;
+
+            privateModels.TryGetValue(row.ModNumber, out var pmInfo);
+            var slotTargets = ResolveModSlotTargets(mod, genSlot, pmInfo);
+            if (slotTargets.Count == 0 && !string.IsNullOrEmpty(genSlot))
+            {
+                bool isolated = pmInfo is not null &&
+                                string.Equals(pmInfo.Status, "isolated", StringComparison.OrdinalIgnoreCase) &&
+                                pmInfo.Models.TryGetValue(genSlot, out var fallbackWork) &&
+                                !string.IsNullOrWhiteSpace(fallbackWork);
+                string target = isolated ? pmInfo!.Models[genSlot] : genSlot;
+                slotTargets.Add((genSlot, target, isolated));
+            }
+
+            ApplySingleExtendedMod(ctx, mod, row.ModNumber, genModDir, row.RelRedirectsPath, genSlot, slotTargets);
         }
 
         // Write modified singleton DBs into vanilla/data and overlay/root.rdb
@@ -176,30 +215,56 @@ public static class RedelbeSetEditor
             Utf8NoBom);
     }
 
+    private static List<(string BaseSlot, string TargetSlotName, bool IsIsolated)> ResolveModSlotTargets(
+        DiscoveredLayer2Mod mod,
+        string primarySlot,
+        PrivateModelRow? pmInfo)
+    {
+        var baseSlots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddBase(string? s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return;
+            string norm = s.Trim().ToUpperInvariant();
+            if (seen.Add(norm))
+                baseSlots.Add(norm);
+        }
+
+        AddBase(primarySlot);
+        foreach (var s in mod.TargetSlots)
+            AddBase(s);
+        if (pmInfo is not null)
+        {
+            foreach (var s in pmInfo.Models.Keys)
+                AddBase(s);
+        }
+
+        bool pmIsolated = pmInfo is not null &&
+                          string.Equals(pmInfo.Status, "isolated", StringComparison.OrdinalIgnoreCase);
+        var result = new List<(string, string, bool)>(baseSlots.Count);
+        foreach (var b in baseSlots)
+        {
+            if (pmIsolated && pmInfo!.Models.TryGetValue(b, out var work) && !string.IsNullOrWhiteSpace(work))
+                result.Add((b, work.Trim().ToUpperInvariant(), true));
+            else
+                result.Add((b, b, false));
+        }
+        return result;
+    }
+
     private static void ApplySingleExtendedMod(
         SetContext ctx,
         DiscoveredLayer2Mod mod,
         int modNumber,
         string genModDir,
         string relRedirectsPath,
-        string baseSlot,
-        string targetSlotName,
-        bool isIsolated)
+        string primaryBaseSlot,
+        IReadOnlyList<(string BaseSlot, string TargetSlotName, bool IsIsolated)> slotTargets)
     {
-        uint targetCosOid = FindCostumeOid(ctx.Doks[Doa6SingletonSet.ScnDbFk], targetSlotName);
         var ce1 = ctx.Doks[Doa6SingletonSet.Ce1CommonFk];
         var ce = ctx.Doks[Doa6SingletonSet.CeFk];
         var mat = ctx.Doks[Doa6SingletonSet.MatEditorFk];
-
-        var cs = ce1.Find(targetCosOid) ?? throw new InvalidDataException($"Missing CS 0x{targetCosOid:X8} for {targetSlotName}");
-        uint mcOid = cs.ReadU32(Doa6SingletonSet.P_Cs_Motor);
-        var mc = ce1.Find(mcOid) ?? throw new InvalidDataException($"Missing MC 0x{mcOid:X8}");
-        uint dmOid = mc.ReadU32(Doa6SingletonSet.P_Mc_Dm);
-        var dm = ce.Find(dmOid) ?? throw new InvalidDataException($"Missing DM 0x{dmOid:X8}");
-
-        uint dmTbcOid = dm.ReadU32(Doa6SingletonSet.P_Dm_TbcObj);
-        var dmTbc = dmTbcOid != 0 ? ce.Find(dmTbcOid) : null;
-        uint dmBaseKtidFk = dmTbc?.ReadU32(Doa6SingletonSet.P_Tbc_Ktid) ?? 0;
 
         var modRedirectsPath = Path.Combine(ctx.SetDir, relRedirectsPath.Replace('/', Path.DirectorySeparatorChar));
         var modRedirects = File.Exists(modRedirectsPath)
@@ -207,9 +272,20 @@ public static class RedelbeSetEditor
             : new Dictionary<string, string>(StringComparer.Ordinal);
         string modRedirectRelBase = (Path.GetDirectoryName(relRedirectsPath) ?? "").Replace('\\', '/').TrimEnd('/');
 
-        // 1. Register standalone/material .g1t, Material/*.ktid, and 0x... custom resources first
-        // Build quick map of file names -> ModFileEntry and categorize slot companions vs material/loose assets
-        var slotCompanions = new Dictionary<string, ModFileEntry>(StringComparer.OrdinalIgnoreCase);
+        bool anyIsolated = slotTargets.Any(t => t.IsIsolated);
+        string labelSlot = !string.IsNullOrEmpty(primaryBaseSlot)
+            ? primaryBaseSlot
+            : (slotTargets.Count > 0 ? slotTargets[0].BaseSlot : mod.Slot);
+
+        // 1. Register standalone/material .g1t, Material/*.ktid, and 0x... custom resources first.
+        // Partition companion files per target baseSlot vs material/loose assets.
+        var companionsByBaseSlot = new Dictionary<string, Dictionary<string, ModFileEntry>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (baseSlot, _, _) in slotTargets)
+        {
+            if (!companionsByBaseSlot.ContainsKey(baseSlot))
+                companionsByBaseSlot[baseSlot] = new Dictionary<string, ModFileEntry>(StringComparer.OrdinalIgnoreCase);
+        }
+
         var extraKtidFiles = new List<ModFileEntry>();
         var extraG1tFiles = new List<ModFileEntry>();
         var otherCustomFiles = new List<ModFileEntry>();
@@ -220,9 +296,23 @@ public static class RedelbeSetEditor
             string normName = KatanaHash.NormalizeRawDbFileName(f.FileName);
             string normExt = Path.GetExtension(normName).ToLowerInvariant();
             string stem = Path.GetFileNameWithoutExtension(normName);
-            if (IsSlotCompanion(stem, baseSlot) && normExt is ".g1m" or ".grp" or ".mtl" or ".oidex" or ".ktid" or ".swg" or ".oid" or ".rigbin" or ".mud")
+
+            string? matchedBaseSlot = null;
+            if (normExt is ".g1m" or ".grp" or ".mtl" or ".oidex" or ".ktid" or ".swg" or ".oid" or ".rigbin" or ".mud")
             {
-                slotCompanions[normExt] = f;
+                foreach (var (baseSlot, _, _) in slotTargets)
+                {
+                    if (IsSlotCompanion(stem, baseSlot))
+                    {
+                        matchedBaseSlot = baseSlot;
+                        break;
+                    }
+                }
+            }
+
+            if (matchedBaseSlot is not null)
+            {
+                companionsByBaseSlot[matchedBaseSlot][normExt] = f;
                 continue;
             }
             if (f.ExtensionLower == ".ktid")
@@ -238,7 +328,6 @@ public static class RedelbeSetEditor
 
         // Index explicit declarations from dokpatches so any name resolution works seamlessly
         var dokExplicitG1tMap = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-        var dokExplicitKtidMap = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         foreach (var dp in mod.DokPatches)
         {
             foreach (var tb in dp.CeTextures.Concat(dp.MatTextures))
@@ -248,6 +337,25 @@ public static class RedelbeSetEditor
             }
         }
 
+        // Collect OIDs referenced in Material/*.ktid and <SLOT>.ktid so custom non-DokPatch textures
+        // referenced by .ktid files also receive valid (collision-isolated) T_TexCtx records.
+        var referencedMatKtidOids = new HashSet<uint>();
+        foreach (var kt in extraKtidFiles)
+        {
+            foreach (var (_, oid) in ParseKtidPairs(File.ReadAllBytes(kt.FullPath)))
+                referencedMatKtidOids.Add(oid);
+        }
+        var referencedSlotKtidOids = new HashSet<uint>();
+        foreach (var slotDict in companionsByBaseSlot.Values)
+        {
+            if (slotDict.TryGetValue(".ktid", out var slotKt))
+            {
+                foreach (var (_, oid) in ParseKtidPairs(File.ReadAllBytes(slotKt.FullPath)))
+                    referencedSlotKtidOids.Add(oid);
+            }
+        }
+
+        var registeredG1ts = new List<(ModFileEntry Entry, uint AssignedFk)>();
         foreach (var g1t in extraG1tFiles)
         {
             var bytes = File.ReadAllBytes(g1t.FullPath);
@@ -257,33 +365,67 @@ public static class RedelbeSetEditor
             if (!origFk.HasValue) continue;
             modRawByOrigFk[origFk.Value] = bytes;
 
-            if (isIsolated)
+            uint assignedFk = origFk.Value;
+            if (anyIsolated)
             {
-                uint assignedFk = RegisterOverlayOrReuse(ctx, origFk.Value, "g1t", bytes);
+                assignedFk = RegisterOverlayOrReuse(ctx, origFk.Value, "g1t", bytes);
                 if (assignedFk != origFk.Value)
                     fkRemap[origFk.Value] = assignedFk;
             }
             else
             {
-                WriteClassicRedirect(ctx, modNumber, baseSlot, origFk.Value, "g1t", bytes, modRedirects, modRedirectRelBase);
+                WriteClassicRedirect(ctx, modNumber, labelSlot, origFk.Value, "g1t", bytes, modRedirects, modRedirectRelBase);
             }
+            registeredG1ts.Add((g1t, assignedFk));
         }
 
         // Handle CeTextures & MatTextures before writing Material/*.ktid and SLOT.ktid so OID collisions remap cleanly
         var ceOidRemap = new Dictionary<uint, uint>();
         var matOidRemap = new Dictionary<uint, uint>();
+        var handledCeTexOids = new HashSet<uint>();
+        var handledMatTexOids = new HashSet<uint>();
 
         foreach (var dp in mod.DokPatches)
         {
             foreach (var tb in dp.CeTextures)
             {
                 uint g1tFk = fkRemap.GetValueOrDefault(tb.G1tFileKtid, tb.G1tFileKtid);
-                EnsureTexContext(ctx, ce, tb.Oid, g1tFk, isIsolated, ceOidRemap, Doa6SingletonSet.CeFk);
+                EnsureTexContext(ctx, ce, tb.Oid, g1tFk, anyIsolated, ceOidRemap, Doa6SingletonSet.CeFk);
+                handledCeTexOids.Add(tb.Oid);
             }
             foreach (var tb in dp.MatTextures)
             {
                 uint g1tFk = fkRemap.GetValueOrDefault(tb.G1tFileKtid, tb.G1tFileKtid);
-                EnsureTexContext(ctx, mat, tb.Oid, g1tFk, isIsolated, matOidRemap, Doa6SingletonSet.MatEditorFk);
+                EnsureTexContext(ctx, mat, tb.Oid, g1tFk, anyIsolated, matOidRemap, Doa6SingletonSet.MatEditorFk);
+                handledMatTexOids.Add(tb.Oid);
+            }
+        }
+
+        // Synthesize T_TexCtx entries for custom named .g1t files referenced by .ktid files without DokPatch entries
+        foreach (var (g1t, assignedFk) in registeredG1ts)
+        {
+            if (g1t.ExplicitHexId.HasValue)
+                continue;
+            string stem = Path.GetFileNameWithoutExtension(g1t.FileName);
+            if (string.IsNullOrWhiteSpace(stem))
+                continue;
+
+            var candidateOids = new HashSet<uint>
+            {
+                KatanaHash.HashRaw($"CE1ResourceStaticTexture\uFF3B{stem}\uFF3D"),
+            };
+            foreach (var (baseSlot, _, _) in slotTargets)
+            {
+                if (!stem.StartsWith(baseSlot + "_", StringComparison.OrdinalIgnoreCase))
+                    candidateOids.Add(KatanaHash.HashRaw($"CE1ResourceStaticTexture\uFF3B{baseSlot}_{stem}\uFF3D"));
+            }
+
+            foreach (uint candOid in candidateOids)
+            {
+                if (referencedSlotKtidOids.Contains(candOid) && handledCeTexOids.Add(candOid))
+                    EnsureTexContext(ctx, ce, candOid, assignedFk, anyIsolated, ceOidRemap, Doa6SingletonSet.CeFk);
+                if (referencedMatKtidOids.Contains(candOid) && handledMatTexOids.Add(candOid))
+                    EnsureTexContext(ctx, mat, candOid, assignedFk, anyIsolated, matOidRemap, Doa6SingletonSet.MatEditorFk);
             }
         }
 
@@ -312,7 +454,7 @@ public static class RedelbeSetEditor
             if (!origFk.HasValue) continue;
             modRawByOrigFk[origFk.Value] = bytes;
 
-            if (isIsolated)
+            if (anyIsolated)
             {
                 uint assignedFk = RegisterOverlayOrReuse(ctx, origFk.Value, "ktid", bytes);
                 if (assignedFk != origFk.Value)
@@ -320,7 +462,7 @@ public static class RedelbeSetEditor
             }
             else
             {
-                WriteClassicRedirect(ctx, modNumber, baseSlot, origFk.Value, "ktid", bytes, modRedirects, modRedirectRelBase);
+                WriteClassicRedirect(ctx, modNumber, labelSlot, origFk.Value, "ktid", bytes, modRedirects, modRedirectRelBase);
             }
         }
 
@@ -330,7 +472,7 @@ public static class RedelbeSetEditor
             var extNoDot = oth.ExtensionLower.TrimStart('.');
             if (!AssetTypes.TryGetTypeKtid(extNoDot, out _)) continue;
             var bytes = File.ReadAllBytes(oth.FullPath);
-            if (isIsolated)
+            if (anyIsolated)
             {
                 uint assignedFk = RegisterOverlayOrReuse(ctx, oth.ExplicitHexId.Value, extNoDot, bytes);
                 if (assignedFk != oth.ExplicitHexId.Value)
@@ -338,129 +480,151 @@ public static class RedelbeSetEditor
             }
             else
             {
-                WriteClassicRedirect(ctx, modNumber, baseSlot, oth.ExplicitHexId.Value, extNoDot, bytes, modRedirects, modRedirectRelBase);
+                WriteClassicRedirect(ctx, modNumber, labelSlot, oth.ExplicitHexId.Value, extNoDot, bytes, modRedirects, modRedirectRelBase);
             }
         }
 
-        // 2. Apply DokPatch NewMaterials (plus fallback for extra materials in .mtl without dokpatch.json)
-        var appliedMatHashes = new HashSet<uint>();
-        foreach (var dp in mod.DokPatches)
+        // 2 & 3. Apply per-slot DokPatch NewMaterials, fallback .mtl new materials, and companion files.
+        for (int slotIdx = 0; slotIdx < slotTargets.Count; slotIdx++)
         {
-            foreach (var nm in dp.NewMaterials)
-            {
-                uint resolvedKtidFk = fkRemap.GetValueOrDefault(nm.KtidFileKtid, nm.KtidFileKtid);
-                string? tplSlotName = !string.IsNullOrWhiteSpace(nm.TemplateSlotName) ? nm.TemplateSlotName : dp.TemplateSlotName;
-                int tplSlot = nm.TemplateMaterialSlot ?? dp.TemplateMaterialSlot;
-                uint tplMiOid = nm.TemplateMiOid != 0 ? nm.TemplateMiOid : dp.TemplateMiOid;
+            var (baseSlot, targetSlotName, isIsolated) = slotTargets[slotIdx];
+            uint targetCosOid = FindCostumeOid(ctx.Doks[Doa6SingletonSet.ScnDbFk], targetSlotName);
+            var cs = ce1.Find(targetCosOid) ?? throw new InvalidDataException($"Missing CS 0x{targetCosOid:X8} for {targetSlotName}");
+            uint mcOid = cs.ReadU32(Doa6SingletonSet.P_Cs_Motor);
+            var mc = ce1.Find(mcOid) ?? throw new InvalidDataException($"Missing MC 0x{mcOid:X8}");
+            uint dmOid = mc.ReadU32(Doa6SingletonSet.P_Mc_Dm);
+            var dm = ce.Find(dmOid) ?? throw new InvalidDataException($"Missing DM 0x{dmOid:X8}");
 
-                ApplyNewMaterial(ctx, cs, mc, baseSlot, nm.NameHash, resolvedKtidFk, tplSlotName, tplSlot, tplMiOid, isIsolated);
-                appliedMatHashes.Add(nm.NameHash);
-            }
-        }
+            uint dmTbcOid = dm.ReadU32(Doa6SingletonSet.P_Dm_TbcObj);
+            var dmTbc = dmTbcOid != 0 ? ce.Find(dmTbcOid) : null;
+            uint dmBaseKtidFk = dmTbc?.ReadU32(Doa6SingletonSet.P_Tbc_Ktid) ?? 0;
 
-        // Fallback for mods modifying <SLOT>.mtl + adding Material/<name>.ktid WITHOUT a dokpatch.json
-        if (slotCompanions.TryGetValue(".mtl", out var mtlFileEntry))
-        {
-            var mtlBytes = File.ReadAllBytes(mtlFileEntry.FullPath);
-            var mtl = MtlFile.Parse(mtlBytes);
-            var curNames = new HashSet<uint>(mc.ReadU32Array(Doa6SingletonSet.P_Mc_NameArr));
-            foreach (var (nameHash, _) in mtl.Names)
+            var slotCompanions = companionsByBaseSlot[baseSlot];
+            var appliedMatHashes = new HashSet<uint>();
+            foreach (var dp in mod.DokPatches)
             {
-                if (curNames.Contains(nameHash) || appliedMatHashes.Contains(nameHash))
+                bool matchesThisSlot = !string.IsNullOrWhiteSpace(dp.SlotName)
+                    ? dp.SlotName.Trim().Equals(baseSlot, StringComparison.OrdinalIgnoreCase)
+                    : (slotIdx == 0 || baseSlot.Equals(labelSlot, StringComparison.OrdinalIgnoreCase));
+                if (!matchesThisSlot)
                     continue;
 
-                // Try matching one of extraKtidFiles by KatanaHash.HashRaw(stem) == nameHash
-                uint matchedKtidFk = 0;
-                foreach (var kt in extraKtidFiles)
+                foreach (var nm in dp.NewMaterials)
                 {
-                    string stem = Path.GetFileNameWithoutExtension(kt.FileName);
-                    if (KatanaHash.HashRaw(stem) == nameHash && kt.ComputedFileKtid.HasValue)
-                    {
-                        matchedKtidFk = fkRemap.GetValueOrDefault(kt.ComputedFileKtid.Value, kt.ComputedFileKtid.Value);
-                        break;
-                    }
-                }
-                if (matchedKtidFk != 0)
-                {
-                    ApplyNewMaterial(ctx, cs, mc, baseSlot, nameHash, matchedKtidFk, null, 0, 0, isIsolated);
-                    appliedMatHashes.Add(nameHash);
-                }
-            }
-        }
+                    uint resolvedKtidFk = fkRemap.GetValueOrDefault(nm.KtidFileKtid, nm.KtidFileKtid);
+                    string? tplSlotName = !string.IsNullOrWhiteSpace(nm.TemplateSlotName) ? nm.TemplateSlotName : dp.TemplateSlotName;
+                    int tplSlot = nm.TemplateMaterialSlot ?? dp.TemplateMaterialSlot;
+                    uint tplMiOid = nm.TemplateMiOid != 0 ? nm.TemplateMiOid : dp.TemplateMiOid;
 
-        // 3. Apply Slot companion files (.g1m, .grp, .mtl, .oidex, .ktid, .swg, .rigbin, .mud, .oid)
-        foreach (var (ext, entry) in slotCompanions)
-        {
-            var bytes = File.ReadAllBytes(entry.FullPath);
-            if (isIsolated)
-            {
-                switch (ext)
-                {
-                    case ".g1m":
-                        UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_G1m), "g1m", bytes, modRedirects, modRedirectRelBase);
-                        break;
-                    case ".grp":
-                        UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_Grp), "grp", bytes, modRedirects, modRedirectRelBase);
-                        break;
-                    case ".mtl":
-                        UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_Mtl), "mtl", bytes, modRedirects, modRedirectRelBase);
-                        break;
-                    case ".oidex":
-                        UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_Oidex), "oidex", bytes, modRedirects, modRedirectRelBase);
-                        break;
-                    case ".ktid":
-                        if (dmBaseKtidFk != 0)
-                        {
-                            var mergedKtid = MergeBaseSlotKtid(ctx, baseSlot, dmBaseKtidFk, bytes, ceOidRemap);
-                            UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dmBaseKtidFk, "ktid", mergedKtid, modRedirects, modRedirectRelBase);
-                        }
-                        break;
-                    case ".swg":
-                    case ".rigbin":
-                    case ".mud":
-                    {
-                        uint propKtid = ext switch
-                        {
-                            ".swg" => P_Dm_Swg,
-                            ".rigbin" => P_Dm_Rigbin,
-                            _ => P_Dm_Mud,
-                        };
-                        uint curFk = dm.ReadU32(propKtid);
-                        uint newFk = AllocFk(ctx);
-                        RegisterNewVanillaOverlayAsset(ctx, newFk, ext.TrimStart('.'), bytes, curFk != 0 ? curFk : null);
-                        dm.SetOrAddU32(propKtid, 5u, newFk);
-                        ctx.DirtyDoks.Add(Doa6SingletonSet.CeFk);
-                        break;
-                    }
-                    case ".oid":
-                        if (KatanaHash.TryResolveFileKtid($"{baseSlot}.oid", out uint oidFk, out _, out _) &&
-                            ctx.OverlayRdb.Find(oidFk) is not null)
-                        {
-                            WriteClassicRedirect(ctx, modNumber, baseSlot, oidFk, "oid", bytes, modRedirects, modRedirectRelBase);
-                        }
-                        break;
+                    ApplyNewMaterial(ctx, cs, mc, baseSlot, nm.NameHash, resolvedKtidFk, tplSlotName, tplSlot, tplMiOid, isIsolated);
+                    appliedMatHashes.Add(nm.NameHash);
                 }
             }
-            else
+
+            // Fallback for mods modifying <SLOT>.mtl + adding Material/<name>.ktid WITHOUT a dokpatch.json
+            if (slotCompanions.TryGetValue(".mtl", out var mtlFileEntry))
             {
-                uint canonicalFk = ext switch
+                var mtlBytes = File.ReadAllBytes(mtlFileEntry.FullPath);
+                var mtl = MtlFile.Parse(mtlBytes);
+                var curNames = new HashSet<uint>(mc.ReadU32Array(Doa6SingletonSet.P_Mc_NameArr));
+                foreach (var (nameHash, _) in mtl.Names)
                 {
-                    ".g1m" => dm.ReadU32(Doa6SingletonSet.P_Dm_G1m),
-                    ".grp" => dm.ReadU32(Doa6SingletonSet.P_Dm_Grp),
-                    ".mtl" => dm.ReadU32(Doa6SingletonSet.P_Dm_Mtl),
-                    ".oidex" => dm.ReadU32(Doa6SingletonSet.P_Dm_Oidex),
-                    ".ktid" => dmBaseKtidFk != 0 ? dmBaseKtidFk : (KatanaHash.TryResolveFileKtid($"{baseSlot}.ktid", out var kf, out _, out _) ? kf : 0),
-                    ".swg" => dm.ReadU32(P_Dm_Swg) is uint sw && sw != 0 ? sw : (KatanaHash.TryResolveFileKtid($"{baseSlot}.swg", out var sf, out _, out _) ? sf : 0),
-                    ".rigbin" => dm.ReadU32(P_Dm_Rigbin) is uint rb && rb != 0 ? rb : (KatanaHash.TryResolveFileKtid($"{baseSlot}.rigbin", out var rbf, out _, out _) ? rbf : 0),
-                    ".mud" => dm.ReadU32(P_Dm_Mud) is uint md && md != 0 ? md : (KatanaHash.TryResolveFileKtid($"{baseSlot}.mud", out var mdf, out _, out _) ? mdf : 0),
-                    ".oid" => KatanaHash.TryResolveFileKtid($"{baseSlot}.oid", out var ofk, out _, out _) ? ofk : 0,
-                    _ => 0,
-                };
-                if (canonicalFk != 0)
+                    if (curNames.Contains(nameHash) || appliedMatHashes.Contains(nameHash))
+                        continue;
+
+                    // Try matching one of extraKtidFiles by KatanaHash.HashRaw(stem) == nameHash
+                    uint matchedKtidFk = 0;
+                    foreach (var kt in extraKtidFiles)
+                    {
+                        string stem = Path.GetFileNameWithoutExtension(kt.FileName);
+                        if (KatanaHash.HashRaw(stem) == nameHash && kt.ComputedFileKtid.HasValue)
+                        {
+                            matchedKtidFk = fkRemap.GetValueOrDefault(kt.ComputedFileKtid.Value, kt.ComputedFileKtid.Value);
+                            break;
+                        }
+                    }
+                    if (matchedKtidFk != 0)
+                    {
+                        ApplyNewMaterial(ctx, cs, mc, baseSlot, nameHash, matchedKtidFk, null, 0, 0, isIsolated);
+                        appliedMatHashes.Add(nameHash);
+                    }
+                }
+            }
+
+            // Apply Slot companion files (.g1m, .grp, .mtl, .oidex, .ktid, .swg, .rigbin, .mud, .oid)
+            foreach (var (ext, entry) in slotCompanions)
+            {
+                var bytes = File.ReadAllBytes(entry.FullPath);
+                if (isIsolated)
                 {
-                    if (ext == ".ktid" && ceOidRemap.Count > 0)
-                        bytes = RemapKtidBytes(bytes, ceOidRemap);
-                    WriteClassicRedirect(ctx, modNumber, baseSlot, canonicalFk, ext.TrimStart('.'), bytes, modRedirects, modRedirectRelBase);
+                    switch (ext)
+                    {
+                        case ".g1m":
+                            UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_G1m), "g1m", bytes, modRedirects, modRedirectRelBase);
+                            break;
+                        case ".grp":
+                            UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_Grp), "grp", bytes, modRedirects, modRedirectRelBase);
+                            break;
+                        case ".mtl":
+                            UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_Mtl), "mtl", bytes, modRedirects, modRedirectRelBase);
+                            break;
+                        case ".oidex":
+                            UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(Doa6SingletonSet.P_Dm_Oidex), "oidex", bytes, modRedirects, modRedirectRelBase);
+                            break;
+                        case ".ktid":
+                            if (dmBaseKtidFk != 0)
+                            {
+                                var mergedKtid = MergeBaseSlotKtid(ctx, baseSlot, dmBaseKtidFk, bytes, ceOidRemap);
+                                UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dmBaseKtidFk, "ktid", mergedKtid, modRedirects, modRedirectRelBase);
+                            }
+                            break;
+                        case ".swg":
+                        case ".rigbin":
+                        case ".mud":
+                        {
+                            uint propKtid = ext switch
+                            {
+                                ".swg" => P_Dm_Swg,
+                                ".rigbin" => P_Dm_Rigbin,
+                                _ => P_Dm_Mud,
+                            };
+                            uint curFk = dm.ReadU32(propKtid);
+                            uint newFk = AllocFk(ctx);
+                            RegisterNewVanillaOverlayAsset(ctx, newFk, ext.TrimStart('.'), bytes, curFk != 0 ? curFk : null);
+                            dm.SetOrAddU32(propKtid, 5u, newFk);
+                            ctx.DirtyDoks.Add(Doa6SingletonSet.CeFk);
+                            break;
+                        }
+                        case ".oid":
+                            if (KatanaHash.TryResolveFileKtid($"{baseSlot}.oid", out uint oidFk, out _, out _) &&
+                                ctx.OverlayRdb.Find(oidFk) is not null)
+                            {
+                                WriteClassicRedirect(ctx, modNumber, baseSlot, oidFk, "oid", bytes, modRedirects, modRedirectRelBase);
+                            }
+                            break;
+                    }
+                }
+                else
+                {
+                    uint canonicalFk = ext switch
+                    {
+                        ".g1m" => dm.ReadU32(Doa6SingletonSet.P_Dm_G1m),
+                        ".grp" => dm.ReadU32(Doa6SingletonSet.P_Dm_Grp),
+                        ".mtl" => dm.ReadU32(Doa6SingletonSet.P_Dm_Mtl),
+                        ".oidex" => dm.ReadU32(Doa6SingletonSet.P_Dm_Oidex),
+                        ".ktid" => dmBaseKtidFk != 0 ? dmBaseKtidFk : (KatanaHash.TryResolveFileKtid($"{baseSlot}.ktid", out var kf, out _, out _) ? kf : 0),
+                        ".swg" => dm.ReadU32(P_Dm_Swg) is uint sw && sw != 0 ? sw : (KatanaHash.TryResolveFileKtid($"{baseSlot}.swg", out var sf, out _, out _) ? sf : 0),
+                        ".rigbin" => dm.ReadU32(P_Dm_Rigbin) is uint rb && rb != 0 ? rb : (KatanaHash.TryResolveFileKtid($"{baseSlot}.rigbin", out var rbf, out _, out _) ? rbf : 0),
+                        ".mud" => dm.ReadU32(P_Dm_Mud) is uint md && md != 0 ? md : (KatanaHash.TryResolveFileKtid($"{baseSlot}.mud", out var mdf, out _, out _) ? mdf : 0),
+                        ".oid" => KatanaHash.TryResolveFileKtid($"{baseSlot}.oid", out var ofk, out _, out _) ? ofk : 0,
+                        _ => 0,
+                    };
+                    if (canonicalFk != 0)
+                    {
+                        if (ext == ".ktid" && ceOidRemap.Count > 0)
+                            bytes = RemapKtidBytes(bytes, ceOidRemap);
+                        WriteClassicRedirect(ctx, modNumber, baseSlot, canonicalFk, ext.TrimStart('.'), bytes, modRedirects, modRedirectRelBase);
+                    }
                 }
             }
         }
@@ -1116,6 +1280,11 @@ public static class RedelbeSetEditor
             if (!mod.IniData.TryGetValue(secName, out var srcSec) || srcSec.Count == 0)
                 continue;
 
+            bool hasWork = srcSec.TryGetValue("work", out var rawW) && !string.IsNullOrWhiteSpace(rawW);
+            bool hasExtraKeys = srcSec.Keys.Any(k => !k.Equals("slot", StringComparison.OrdinalIgnoreCase));
+            if (!hasWork && !hasExtraKeys)
+                continue;
+
             var targetSec = GetOrAddOrderedSection(sections, secName);
             foreach (var kv in srcSec)
             {
@@ -1151,6 +1320,19 @@ public static class RedelbeSetEditor
                         pmSec[wrkKey] = wrkHex;
                         changed = true;
                     }
+                }
+            }
+        }
+
+        if (mod.IniData.TryGetValue("Aura", out var auraSec) && auraSec.Count > 0)
+        {
+            var targetAura = GetOrAddOrderedSection(sections, "Aura");
+            foreach (var kv in auraSec)
+            {
+                if (!targetAura.TryGetValue(kv.Key, out var curVal) || !string.Equals(curVal, kv.Value, StringComparison.Ordinal))
+                {
+                    targetAura[kv.Key] = kv.Value;
+                    changed = true;
                 }
             }
         }

@@ -8,7 +8,10 @@ namespace RedelbeLrSync;
 
 public static class Program
 {
-    private const string ExtendedVersion = "redelbe-lr-sync-ext-v2";
+    private const string ExtendedVersion = "redelbe-lr-sync-ext-v4";
+    private const string EmbeddedBaseResourceName = "REDELBE_LR_Sync_Base.exe";
+    private const string EmbeddedBaseSha256 = "E27E09161A038B750960C26FEC678121446D2EC2E1A752866974C09B427AC239";
+    private const string ObsoleteNov25BaseSha256 = "61EE42B8E37315419918A9AC1E497A61B605BE6025EEA65EAEB8BD8787C72D00";
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public static int Main(string[] args)
@@ -292,13 +295,114 @@ public static class Program
     private static string? ResolveBaseExe(string? gameDir)
     {
         var besideExe = Path.Combine(AppContext.BaseDirectory, "REDELBE_LR_Sync_Base.exe");
-        if (File.Exists(besideExe)) return besideExe;
+        if (IsUsableExternalBaseExe(besideExe)) return besideExe;
         if (!string.IsNullOrEmpty(gameDir))
         {
             var inGame = Path.Combine(gameDir, "REDELBE_LR_Sync_Base.exe");
-            if (File.Exists(inGame)) return inGame;
+            if (IsUsableExternalBaseExe(inGame)) return inGame;
         }
+        return ExtractEmbeddedBaseExe();
+    }
+
+    private static bool IsUsableExternalBaseExe(string path)
+    {
+        if (!File.Exists(path)) return false;
+        try
+        {
+            string sha = ComputeFileSha256(path);
+            return !sha.Equals(ObsoleteNov25BaseSha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? ExtractEmbeddedBaseExe()
+    {
+        var asm = System.Reflection.Assembly.GetExecutingAssembly();
+        using var resourceStream = asm.GetManifestResourceStream(EmbeddedBaseResourceName);
+        if (resourceStream is null)
+            return null;
+
+        var candidateDirs = new List<string>();
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+            candidateDirs.Add(Path.Combine(localAppData, "REDELBE_LR_Sync_Extended", "base_e27e0916"));
+        candidateDirs.Add(Path.Combine(Path.GetTempPath(), "REDELBE_LR_Sync_Extended", "base_e27e0916"));
+
+        foreach (string dir in candidateDirs)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string targetPath = Path.Combine(dir, "REDELBE_LR_Sync_Base.exe");
+                if (File.Exists(targetPath) &&
+                    ComputeFileSha256(targetPath).Equals(EmbeddedBaseSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return targetPath;
+                }
+
+                string tmpPath = Path.Combine(dir, $"REDELBE_LR_Sync_Base.{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    resourceStream.Position = 0;
+                    using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        resourceStream.CopyTo(fs);
+                    }
+
+                    string sha = ComputeFileSha256(tmpPath);
+                    if (!sha.Equals(EmbeddedBaseSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteFile(tmpPath);
+                        return null;
+                    }
+
+                    try
+                    {
+                        File.Move(tmpPath, targetPath, overwrite: true);
+                        return targetPath;
+                    }
+                    catch (IOException) when (File.Exists(targetPath) &&
+                        ComputeFileSha256(targetPath).Equals(EmbeddedBaseSha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteFile(tmpPath);
+                        return targetPath;
+                    }
+                }
+                catch
+                {
+                    TryDeleteFile(tmpPath);
+                    throw;
+                }
+            }
+            catch
+            {
+                // Try fallback cache directory if LocalAppData is not writable.
+            }
+        }
+
         return null;
+    }
+
+    private static string ComputeFileSha256(string path)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return Convert.ToHexString(sha.ComputeHash(fs));
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+        }
     }
 
     private static void CleanupStaleWorkDirs(string redelbeDir)

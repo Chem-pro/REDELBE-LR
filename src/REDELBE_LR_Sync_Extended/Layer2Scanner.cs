@@ -20,6 +20,7 @@ public sealed class DiscoveredLayer2Mod
     public required string RelativeFolder { get; init; }
     public required string ModName { get; init; }
     public required string Slot { get; init; }
+    public IReadOnlyList<string> TargetSlots { get; init; } = Array.Empty<string>();
     public required string ModType { get; init; }
     public required IReadOnlyList<ModFileEntry> Files { get; init; }
     public required IReadOnlyList<DokPatch> DokPatches { get; init; }
@@ -73,16 +74,8 @@ public static class Layer2Scanner
             if (File.Exists(sysRdbPath))
                 sysRdb = RdbFile.Load(sysRdbPath);
 
-            try
-            {
-                var ws = CreateWorkspace(gameDir);
-                using var ex = AssetExtractor.Open(ws);
-                singletons = Doa6SingletonSet.Load(ex);
-            }
-            catch
-            {
-                // Non-fatal during scan; we can still inspect RDB and dokpatch files.
-            }
+            singletons = TryLoadSingletons(CreateWorkspace(gameDir))
+                         ?? TryLoadSingletons(CreateLiveOnlyWorkspace(fdataDir));
         }
 
         foreach (var mod in mods)
@@ -118,10 +111,14 @@ public static class Layer2Scanner
         if (iniPath is null) return null;
 
         var ini = ParseIni(iniPath);
-        string name = GetIniValue(ini, "General", "name") ?? Path.GetFileName(folder);
+        string? rawName = GetIniValue(ini, "General", "name");
+        string name = string.IsNullOrWhiteSpace(rawName)
+            ? Path.GetFileName(folder)
+            : rawName.Trim().Trim('"', '\'');
         string modType = (GetIniValue(ini, "General", "type") ?? "costume").Trim().Trim('"', '\'');
+        var orderedSections = GetOrderedSlotSections(modType);
         string slot = "";
-        foreach (var sec in IniSlotSections)
+        foreach (var sec in orderedSections)
         {
             var v = GetIniValue(ini, sec, "slot");
             if (!string.IsNullOrWhiteSpace(v))
@@ -156,25 +153,25 @@ public static class Layer2Scanner
             }
 
             uint? hexId = null;
+            uint? computed = null;
             var stem = Path.GetFileNameWithoutExtension(fileName);
             if (stem.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && stem.Length == 10 &&
                 uint.TryParse(stem.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out uint parsedHex))
             {
                 hexId = parsedHex;
+                computed = parsedHex;
             }
-
-            uint? computed = null;
-            if (hexId.HasValue)
-            {
-                computed = hexId.Value;
-            }
-            else if (KatanaHash.TryResolveFileKtid(fileName, out uint h, out _, out _))
+            else if (KatanaHash.TryResolveFileKtid(fileName, out uint h, out _, out bool isNamed))
             {
                 computed = h;
+                if (!isNamed)
+                    hexId = h;
             }
 
             files.Add(new ModFileEntry(path, rel, fileName, ext, hexId, computed));
         }
+
+        var targetSlots = CollectTargetSlots(ini, modType, orderedSections, dokPatches, files);
 
         return new DiscoveredLayer2Mod
         {
@@ -182,6 +179,7 @@ public static class Layer2Scanner
             RelativeFolder = Path.GetRelativePath(root, folder),
             ModName = name,
             Slot = slot,
+            TargetSlots = targetSlots,
             ModType = modType,
             Files = files,
             DokPatches = dokPatches,
@@ -208,8 +206,7 @@ public static class Layer2Scanner
                 if (mod.IniData.TryGetValue(sec, out var secDict) && secDict.Count > 0)
                 {
                     bool hasWork = secDict.TryGetValue("work", out var w) && !string.IsNullOrWhiteSpace(w);
-                    bool hasSlot = secDict.TryGetValue("slot", out var s) && !string.IsNullOrWhiteSpace(s);
-                    if (hasWork || hasSlot)
+                    if (hasWork)
                         reasons.Add($"ini_{sec.ToLowerInvariant()}_override");
                 }
             }
@@ -228,21 +225,24 @@ public static class Layer2Scanner
             {
                 uint? fk = f.ComputedFileKtid;
                 bool inRdb = fk.HasValue && (rootRdb.Find(fk.Value) is not null || sysRdb?.Find(fk.Value) is not null);
-                if (!inRdb)
+                if (!inRdb && f.ExplicitHexId.HasValue)
                 {
-                    bool inMaterialDir = f.RelativePath.Contains($"Material{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-                                         || f.RelativePath.Contains("Material/", StringComparison.OrdinalIgnoreCase);
-                    bool isLrStyleTex = f.FileName.Contains("_kids", StringComparison.OrdinalIgnoreCase);
-                    if (f.ExplicitHexId.HasValue || inMaterialDir || isLrStyleTex)
-                        reasons.Add($"unregistered_g1t({f.FileName})");
+                    reasons.Add($"unregistered_g1t({f.FileName})");
                 }
             }
 
-            if (f.ExtensionLower == ".mtl" && singletons is not null && !string.IsNullOrEmpty(mod.Slot))
+            if (f.ExtensionLower == ".mtl" && singletons is not null)
             {
                 try
                 {
-                    uint cosOid = singletons.CostumeOid(mod.Slot);
+                    string stem = Path.GetFileNameWithoutExtension(f.FileName);
+                    string targetSlot = TryParseSlotName(stem, out string parsedMtlSlot)
+                        ? parsedMtlSlot
+                        : mod.Slot;
+                    if (string.IsNullOrEmpty(targetSlot))
+                        continue;
+
+                    uint cosOid = singletons.CostumeOid(targetSlot);
                     var info = singletons.ResolveMaterial(cosOid);
                     var mtl = MtlFile.Parse(File.ReadAllBytes(f.FullPath));
                     if (mtl.NumNames != info.NameArr.Length ||
@@ -274,6 +274,30 @@ public static class Layer2Scanner
             Databases = new[] { "root", "system" },
             Supported = true,
         });
+
+    private static GameWorkspace CreateLiveOnlyWorkspace(string fdataDir) =>
+        new(new GameInstall
+        {
+            Id = "doa6lr",
+            DisplayName = "DOA6LR",
+            InstallPath = fdataDir,
+            PackageDir = ".",
+            Databases = new[] { "root", "system" },
+            Supported = true,
+        });
+
+    private static Doa6SingletonSet? TryLoadSingletons(GameWorkspace ws)
+    {
+        try
+        {
+            using var ex = AssetExtractor.Open(ws);
+            return Doa6SingletonSet.Load(ex);
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public static string? FindFileCaseInsensitive(string dir, string targetName)
     {
@@ -341,4 +365,90 @@ public static class Layer2Scanner
 
     public static string? GetIniValue(Dictionary<string, Dictionary<string, string>> ini, string section, string key) =>
         ini.TryGetValue(section, out var sec) && sec.TryGetValue(key, out var val) ? val : null;
+
+    private static string[] GetOrderedSlotSections(string modType) =>
+        modType.ToLowerInvariant() switch
+        {
+            "hair" => new[] { "Hair", "Costume", "Face" },
+            "face" => new[] { "Face", "Costume", "Hair" },
+            _ => IniSlotSections,
+        };
+
+    private static IReadOnlyList<string> CollectTargetSlots(
+        Dictionary<string, Dictionary<string, string>> ini,
+        string modType,
+        string[] orderedSections,
+        List<DokPatch> dokPatches,
+        List<ModFileEntry> files)
+    {
+        var slots = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddSlot(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string norm = raw.Trim().Trim('"', '\'').ToUpperInvariant();
+            if (!string.IsNullOrEmpty(norm) && seen.Add(norm))
+                slots.Add(norm);
+        }
+
+        foreach (var sec in orderedSections)
+        {
+            if (!ini.TryGetValue(sec, out var secDict))
+                continue;
+            bool isSecondaryWorkOverride =
+                !modType.Equals(sec, StringComparison.OrdinalIgnoreCase) &&
+                secDict.TryGetValue("work", out var w) &&
+                !string.IsNullOrWhiteSpace(w);
+            if (isSecondaryWorkOverride)
+                continue;
+            if (secDict.TryGetValue("slot", out var secSlot))
+                AddSlot(secSlot);
+        }
+
+        foreach (var dp in dokPatches)
+            AddSlot(dp.SlotName);
+
+        foreach (var f in files)
+        {
+            if (f.ExtensionLower is ".g1m" or ".grp" or ".mtl" or ".oidex")
+            {
+                string stem = Path.GetFileNameWithoutExtension(f.FileName);
+                if (TryParseSlotName(stem, out string parsedSlot))
+                    AddSlot(parsedSlot);
+            }
+        }
+
+        return slots;
+    }
+
+    public static bool TryParseSlotName(string stem, out string slotName)
+    {
+        slotName = "";
+        if (string.IsNullOrWhiteSpace(stem)) return false;
+        string trimmed = stem.Trim();
+        var parts = trimmed.Split('_');
+        if (parts.Length != 3) return false;
+
+        if (parts[0].Length is < 2 or > 6) return false;
+        foreach (char ch in parts[0])
+        {
+            if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')))
+                return false;
+        }
+
+        string kind = parts[1].ToUpperInvariant();
+        if (kind is not ("COS" or "HAIR" or "FACE"))
+            return false;
+
+        if (parts[2].Length != 3) return false;
+        foreach (char ch in parts[2])
+        {
+            if (ch < '0' || ch > '9')
+                return false;
+        }
+
+        slotName = $"{parts[0].ToUpperInvariant()}_{kind}_{parts[2]}";
+        return true;
+    }
 }

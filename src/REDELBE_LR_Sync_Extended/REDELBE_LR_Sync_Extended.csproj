@@ -16,4 +16,8 @@
     <ProjectReference Include="..\Kashira.Core\Kashira.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="Exists('Resources\REDELBE_LR_Sync_Base.exe')">
+    <EmbeddedResource Include="Resources\REDELBE_LR_Sync_Base.exe" LogicalName="REDELBE_LR_Sync_Base.exe" />
+  </ItemGroup>
+
 </Project>

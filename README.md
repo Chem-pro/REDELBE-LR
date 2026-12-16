@@ -17,7 +17,14 @@ Preview: https://youtu.be/Xx5AVRevxg0
 
 ## Fork Updates (`REDELBE_LR_Sync_Extended`)
 
-This fork adds an updated `REDELBE_LR_Sync.exe` under `src/` (built on .NET 8 with `Kashira.Core`) to support extended Layer2 materials and textures (`.dokpatch.json`, `newMaterials`, `ceTextures`, `matTextures`, and custom `.ktid`/`.g1t` material loading).
+This fork adds an updated `REDELBE_LR_Sync.exe` under `src/` (built on .NET 8 with `Kashira.Core` and compatible with `REDELBE_LR_Alpha_152a_Title_Update_20261213`) to support extended Layer2 workflows:
+
+- `.dokpatch.json`, `newMaterials`, `ceTextures`, and `matTextures`
+- Custom `.ktid` + named/hex `.g1t` textures (including automatic `T_TexCtx` synthesis and collision isolation without `.dokpatch.json`)
+- Isolated `.swg`, `.rigbin`, `.mud` / `.mud.kidsobjdb`, and `.oid` companions
+- Multi-slot Layer2 mods, cross-slot `[Face]` / `[Hair]` `work` overrides (with `[PrivateModel]` hash injection), and `[Aura]` preservation
+- Legacy `_kids*.g1t` pass-through compatibility and live `fdata_package` fallback when `_Kashira/backup` is stale
+- Optional embedded 2026-12-13 base synchronizer (`src/REDELBE_LR_Sync_Extended/Resources/REDELBE_LR_Sync_Base.exe`, automatically ignoring obsolete 2026-11-25 base binaries)
 
 ### Source Layout
 - `src/REDELBE_LR_Sync_Extended/` — Extended `REDELBE_LR_Sync` implementation
@@ -25,13 +32,15 @@ This fork adds an updated `REDELBE_LR_Sync.exe` under `src/` (built on .NET 8 wi
 - `src/Kashira.Core/` — Shared RDB/DOK/DokPatch core library
 
 ### Build & Test (.NET 8 SDK)
+*(Optional)* Place the upstream `REDELBE_LR_Sync.exe` from `REDELBE_LR_Alpha_152a_Title_Update_20261213` at `src/REDELBE_LR_Sync_Extended/Resources/REDELBE_LR_Sync_Base.exe` before building to embed it into the single-file executable.
+
 ```powershell
 dotnet test src/REDELBE_LR_Sync_Extended.Tests/REDELBE_LR_Sync_Extended.Tests.csproj
-dotnet publish src/REDELBE_LR_Sync_Extended/REDELBE_LR_Sync_Extended.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish_win64
+dotnet publish src/REDELBE_LR_Sync_Extended/REDELBE_LR_Sync_Extended.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish_win64
 ```
 
 ### For Users (Pre-built Update)
-Download `REDELBE_LR_Sync.exe` from the **Releases** tab and drop it into your `Dead or Alive 6 Last Round` game directory, overwriting the existing file from `REDELBE_LR_Alpha_152a_Title_Update_20261125`.
+Download `REDELBE_LR_Sync.exe` from the **Releases** tab and drop it into your `Dead or Alive 6 Last Round` game directory, overwriting the existing `REDELBE_LR_Sync.exe` from `REDELBE_LR_Alpha_152a_Title_Update_20261213` (also works standalone with the 2026-12-13 base embedded).
 
 ---
 

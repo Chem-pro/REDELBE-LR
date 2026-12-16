@@ -776,6 +776,524 @@ public sealed class ExtendedSyncTests : IDisposable
         Assert.Equal("0xc7d5bfc6", Layer2Scanner.GetIniValue(genIni, "PrivateModel", "work_hair"));
     }
 
+    [Fact]
+    public void ScannerAndLiveReader_FallBackToLiveFdata_WhenKashiraBackupIsStale()
+    {
+        var gameDir = Path.Combine(_tempRoot, "stale_backup_game");
+        var fdataDir = Path.Combine(gameDir, "fdata_package");
+        var bakDir = Path.Combine(gameDir, "_Kashira", "backup");
+        Directory.CreateDirectory(fdataDir);
+        Directory.CreateDirectory(bakDir);
+
+        const uint kG1m001 = 0x20000001;
+        var g1mPayload = new byte[] { 0x47, 0x31, 0x4D, 0x5F, 1, 2, 3, 4 };
+        var scnBytes = BuildDok(MakeScnRoot(0x100, new[] { "JAN_FACE_001" }, new uint[] { 0x1000 }));
+        var ce1Bytes = BuildDok(
+            MakeCs(0x1000, 1, new uint[] { 0x3000 }, 0x1100),
+            MakeMc(0x1100, 0x2000, new uint[] { 0x11111111 }, new uint[] { 0x11111111, 0x3000 }));
+        var ceBytes = BuildDok(
+            MakeTbc(0x2010, 0x20000005),
+            MakeDm(0x2000, kG1m001, 0x20000003, 0x20000002, 0x20000004, 0x2010, 0x20000006, 0x20000007, 0x20000008));
+        var matBytes = BuildDok(
+            MakeTbc(0x3100, 0x20000005),
+            MakeMbe(0x3000, 0x3100));
+
+        var contBuf = new MemoryStream();
+        uint fdataHash = 0x12345678;
+        var rdbMs = new MemoryStream();
+        var rdbHdr = new byte[0x20];
+        "_DRK0000"u8.CopyTo(rdbHdr);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdbHdr.AsSpan(0x08), 0x20);
+        "data/\0\0\0"u8.CopyTo(rdbHdr.AsSpan(0x18));
+        rdbMs.Write(rdbHdr);
+
+        var defs = new (uint fk, uint tid, uint etype, byte[] pl)[]
+        {
+            (kG1m001, 0x563BDEF1, 0x14, g1mPayload),
+            (Doa6SingletonSet.ScnDbFk, 0x20A6A0BB, 0x01, scnBytes),
+            (Doa6SingletonSet.CeFk, 0x20A6A0BB, 0x01, ceBytes),
+            (Doa6SingletonSet.Ce1CommonFk, 0x20A6A0BB, 0x01, ce1Bytes),
+            (Doa6SingletonSet.MatEditorFk, 0x20A6A0BB, 0x01, matBytes),
+        }.OrderBy(x => x.fk).ToList();
+
+        foreach (var (fk, tid, etype, pl) in defs)
+        {
+            byte[] tplPrefix = new byte[0x38];
+            "IDRK0000"u8.CopyTo(tplPrefix);
+            BinaryPrimitives.WriteUInt32LittleEndian(tplPrefix.AsSpan(0x28), tid);
+            byte[] block = IdrkBlock.Build(pl, tplPrefix, compress: false, fileKtid: fk);
+            long fOff = contBuf.Position;
+            contBuf.Write(block);
+
+            var entry = new byte[72];
+            "IDRK0000"u8.CopyTo(entry);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry.AsSpan(0x08), 69);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry.AsSpan(0x10), 13);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry.AsSpan(0x18), (ulong)pl.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x20), etype);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x24), fk);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x28), tid);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x2C), 0x00020000u);
+            int meta = 69 - 13;
+            BinaryPrimitives.WriteUInt16LittleEndian(entry.AsSpan(meta), 3073);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(meta + 2), (uint)fOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(meta + 6), (uint)block.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(entry.AsSpan(meta + 10), 0);
+            rdbMs.Write(entry);
+        }
+
+        var liveRdb = rdbMs.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(liveRdb.AsSpan(0x10), (uint)defs.Count);
+        File.WriteAllBytes(Path.Combine(fdataDir, "root.rdb"), liveRdb);
+
+        var rdxBuf = new byte[8];
+        BinaryPrimitives.WriteUInt16LittleEndian(rdxBuf.AsSpan(0), 0);
+        BinaryPrimitives.WriteUInt16LittleEndian(rdxBuf.AsSpan(2), 0xFFFF);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdxBuf.AsSpan(4), fdataHash);
+        File.WriteAllBytes(Path.Combine(fdataDir, "root.rdx"), rdxBuf);
+        File.WriteAllBytes(Path.Combine(fdataDir, RdxFile.FdataName(fdataHash)), contBuf.ToArray());
+
+        // Write stale backup RDB pointing to bogus offsets inside the fdata file
+        var staleRdb = (byte[])liveRdb.Clone();
+        for (int pos = 0x20; pos + 69 <= staleRdb.Length; pos += 72)
+        {
+            int meta = pos + 69 - 13;
+            BinaryPrimitives.WriteUInt32LittleEndian(staleRdb.AsSpan(meta + 2), 3u); // misaligned non-IDRK offset
+        }
+        File.WriteAllBytes(Path.Combine(bakDir, "root.rdb"), staleRdb);
+        File.WriteAllBytes(Path.Combine(bakDir, "root.rdx"), rdxBuf);
+
+        var (_, _, _, singletons) = Layer2Scanner.Scan(gameDir);
+        Assert.NotNull(singletons);
+        uint cosOid = singletons!.CostumeOid("JAN_FACE_001");
+        Assert.Equal(kG1m001, singletons.ResolveAssets(cosOid).G1m);
+
+        using var live = LiveFdataReader.Open(gameDir)!;
+        var extracted = live.ExtractFromBackupOrLive(gameDir, kG1m001);
+        Assert.Equal(g1mPayload, extracted);
+    }
+
+    [Fact]
+    public void Scanner_LegacyKidsG1tAndMultiSlotHairHeadWithoutWork_StayInNativeBaseSync()
+    {
+        var gameDir = Path.Combine(_tempRoot, "legacy_kids_native");
+        var scnBytes = BuildDok(MakeScnRoot(0x100, new[] { "KOK_COS_001", "KOK_HAIR_001", "KOK_FACE_001", "KOK_FACE_032" },
+            new[] { KatanaHash.HashRaw("KOK_COS_001"), KatanaHash.HashRaw("KOK_HAIR_001"), KatanaHash.HashRaw("KOK_FACE_001"), KatanaHash.HashRaw("KOK_FACE_032") }));
+        var cosMtl = BuildMtl(0x11111111u);
+        var hairMtl = BuildMtl(0x22222222u);
+        var faceMtl = BuildMtl(0x33333333u);
+
+        uint cosOid = KatanaHash.HashRaw("KOK_COS_001");
+        uint hairOid = KatanaHash.HashRaw("KOK_HAIR_001");
+        uint faceOid = KatanaHash.HashRaw("KOK_FACE_001");
+        uint face032Oid = KatanaHash.HashRaw("KOK_FACE_032");
+
+        var ce1Bytes = BuildDok(
+            MakeCs(cosOid, 1, new[] { 0x3001u }, 0x1101),
+            MakeMc(0x1101, 0x2001, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }),
+            MakeCs(hairOid, 1, new[] { 0x3002u }, 0x1102),
+            MakeMc(0x1102, 0x2002, new[] { 0x22222222u }, new[] { 0x22222222u, 0x3002u }),
+            MakeCs(faceOid, 1, new[] { 0x3003u }, 0x1103),
+            MakeMc(0x1103, 0x2003, new[] { 0x33333333u }, new[] { 0x33333333u, 0x3003u }),
+            MakeCs(face032Oid, 1, new[] { 0x3004u }, 0x1104),
+            MakeMc(0x1104, 0x2004, new[] { 0x33333333u }, new[] { 0x33333333u, 0x3004u }));
+        var ceBytes = BuildDok(
+            MakeTbc(0x2101, 0x20000105u), MakeDm(0x2001, 0x20000101u, 0x20000103u, 0x20000102u, 0x20000104u, 0x2101u, 0x20000106u),
+            MakeTbc(0x2102, 0x20000205u), MakeDm(0x2002, 0x20000201u, 0x20000203u, 0x20000202u, 0x20000204u, 0x2102u, 0x20000206u),
+            MakeTbc(0x2103, 0x20000305u), MakeDm(0x2003, 0x20000301u, 0x20000303u, 0x20000302u, 0x20000304u, 0x2103u, 0x20000306u),
+            MakeTbc(0x2104, 0x20000405u), MakeDm(0x2004, 0x20000401u, 0x20000403u, 0x20000402u, 0x20000404u, 0x2104u, 0x20000406u));
+        var matBytes = BuildDok(
+            MakeTbc(0x3101, 0x20000105u), MakeMbe(0x3001, 0x3101),
+            MakeTbc(0x3102, 0x20000205u), MakeMbe(0x3002, 0x3102),
+            MakeTbc(0x3103, 0x20000305u), MakeMbe(0x3003, 0x3103),
+            MakeTbc(0x3104, 0x20000405u), MakeMbe(0x3004, 0x3104));
+
+        WriteSyntheticRdb(gameDir, null, new (uint, uint, uint, byte[])[]
+        {
+            (Doa6SingletonSet.ScnDbFk, 0x20A6A0BBu, 0x01u, scnBytes),
+            (Doa6SingletonSet.Ce1CommonFk, 0x20A6A0BBu, 0x01u, ce1Bytes),
+            (Doa6SingletonSet.CeFk, 0x20A6A0BBu, 0x01u, ceBytes),
+            (Doa6SingletonSet.MatEditorFk, 0x20A6A0BBu, 0x01u, matBytes),
+        });
+
+        // Mod 1: Olivia costume with empty [General] name and unregistered _kidsalb.g1t
+        var oliviaDir = Path.Combine(gameDir, "REDELBE_LR", "Layer2", "(Custom Character) Olivia");
+        Directory.CreateDirectory(Path.Combine(oliviaDir, "Character"));
+        Directory.CreateDirectory(Path.Combine(oliviaDir, "Material"));
+        File.WriteAllText(Path.Combine(oliviaDir, "mod.ini"), "[General]\ntype = costume\nname = \n[Costume]\nslot = KOK_COS_001\n");
+        File.WriteAllBytes(Path.Combine(oliviaDir, "Character", "KOK_COS_001.g1m"), new byte[] { 1, 2, 3, 4 });
+        File.WriteAllBytes(Path.Combine(oliviaDir, "Character", "KOK_COS_001.mtl"), cosMtl);
+        File.WriteAllBytes(Path.Combine(oliviaDir, "Material", "MPR_COS_001_01_kidsalb.g1t"), new byte[] { 9, 8, 7 });
+
+        // Mod 2: Hair-Head multi-slot without work override and with unregistered _kidsalb.g1t
+        var hairHeadDir = Path.Combine(gameDir, "REDELBE_LR", "Layer2", "(Hair-Head) Olivia Side Bun");
+        Directory.CreateDirectory(Path.Combine(hairHeadDir, "Character"));
+        Directory.CreateDirectory(Path.Combine(hairHeadDir, "Material"));
+        File.WriteAllText(Path.Combine(hairHeadDir, "mod.ini"), "[General]\ntype = hair\nname = \n[Hair]\nslot = KOK_HAIR_001\n[Face]\nslot = KOK_FACE_001\n");
+        File.WriteAllBytes(Path.Combine(hairHeadDir, "Character", "KOK_HAIR_001.g1m"), new byte[] { 1, 2, 3 });
+        File.WriteAllBytes(Path.Combine(hairHeadDir, "Character", "KOK_HAIR_001.mtl"), hairMtl);
+        File.WriteAllBytes(Path.Combine(hairHeadDir, "Character", "KOK_FACE_001.g1m"), new byte[] { 4, 5, 6 });
+        File.WriteAllBytes(Path.Combine(hairHeadDir, "Character", "KOK_FACE_001.mtl"), faceMtl);
+        File.WriteAllBytes(Path.Combine(hairHeadDir, "Character", "KOK_FACE_032.g1m"), new byte[] { 7, 8, 9 });
+        File.WriteAllBytes(Path.Combine(hairHeadDir, "Material", "MPR_HAIR_001_01_kidsalb.g1t"), new byte[] { 5, 4, 3 });
+
+        var (mods, _, _, _) = Layer2Scanner.Scan(gameDir);
+        Assert.Equal(2, mods.Count);
+
+        var olivia = mods.Single(m => m.ModName == "(Custom Character) Olivia");
+        Assert.Equal("KOK_COS_001", olivia.Slot);
+        Assert.False(olivia.NeedsExtendedSupport);
+
+        var hairHead = mods.Single(m => m.ModName == "(Hair-Head) Olivia Side Bun");
+        Assert.Equal("KOK_HAIR_001", hairHead.Slot);
+        Assert.Equal(new[] { "KOK_HAIR_001", "KOK_FACE_001", "KOK_FACE_032" }, hairHead.TargetSlots);
+        Assert.False(hairHead.NeedsExtendedSupport);
+    }
+
+    [Fact]
+    public void SetEditor_MultiSlotExtendedMod_PatchesBothHairAndFaceIsolatedSlots()
+    {
+        var gameDir = Path.Combine(_tempRoot, "game_multislot");
+        var setDir = Path.Combine(gameDir, "REDELBE_LR", "sets", "test_multislot");
+        Directory.CreateDirectory(Path.Combine(setDir, "Layer2", "0001_KOK_HAIR_001", "data"));
+
+        uint hair001 = KatanaHash.HashRaw("KOK_HAIR_001"), hair901 = KatanaHash.HashRaw("KOK_HAIR_901");
+        uint face001 = KatanaHash.HashRaw("KOK_FACE_001"), face901 = KatanaHash.HashRaw("KOK_FACE_901");
+        const uint kHairG1m001 = 0x20001001, kHairG1m901 = 0x0FA91001, kHairMtl = 0x20001002, kHairGrp = 0x20001003, kHairOidex = 0x20001004, kHairKtid = 0x20001005, kHairSwg = 0x20001006;
+        const uint kFaceG1m001 = 0x20002001, kFaceG1m901 = 0x0FA92001, kFaceMtl = 0x20002002, kFaceGrp = 0x20002003, kFaceOidex = 0x20002004, kFaceKtid = 0x20002005, kFaceSwg = 0x20002006;
+        const uint kTemplateKtid = 0x20009001, kTemplateG1t = 0x20009002;
+        var dummy = new byte[] { 1, 2, 3, 4 };
+
+        var scnBytes = BuildDok(MakeScnRoot(0x100,
+            new[] { "KOK_HAIR_001", "KOK_HAIR_901", "KOK_FACE_001", "KOK_FACE_901" },
+            new[] { hair001, hair901, face001, face901 }));
+        var ce1Bytes = BuildDok(
+            MakeCs(hair001, 1, new[] { 0x3001u }, 0x1101),
+            MakeMc(0x1101, 0x2001, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }),
+            MakeCs(hair901, 1, new[] { 0x3001u }, 0x9101),
+            MakeMc(0x9101, 0x9201, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }),
+            MakeCs(face001, 1, new[] { 0x3002u }, 0x1102),
+            MakeMc(0x1102, 0x2002, new[] { 0x22222222u }, new[] { 0x22222222u, 0x3002u }),
+            MakeCs(face901, 1, new[] { 0x3002u }, 0x9102),
+            MakeMc(0x9102, 0x9202, new[] { 0x22222222u }, new[] { 0x22222222u, 0x3002u }));
+        var ceBytes = BuildDok(
+            MakeTbc(0x2101, kHairKtid), MakeDm(0x2001, kHairG1m001, kHairGrp, kHairMtl, kHairOidex, 0x2101, kHairSwg),
+            MakeTbc(0x9211, kHairKtid), MakeDm(0x9201, kHairG1m901, kHairGrp, kHairMtl, kHairOidex, 0x9211, kHairSwg),
+            MakeTbc(0x2102, kFaceKtid), MakeDm(0x2002, kFaceG1m001, kFaceGrp, kFaceMtl, kFaceOidex, 0x2102, kFaceSwg),
+            MakeTbc(0x9212, kFaceKtid), MakeDm(0x9202, kFaceG1m901, kFaceGrp, kFaceMtl, kFaceOidex, 0x9212, kFaceSwg));
+        var matBytes = BuildDok(
+            MakeTbc(0x3101, kHairKtid), MakeMbe(0x3001, 0x3101),
+            MakeTbc(0x3102, kFaceKtid), MakeMbe(0x3002, 0x3102));
+
+        WriteSyntheticRdb(gameDir, setDir, new (uint, uint, uint, byte[])[]
+        {
+            (kHairG1m001, 0x563BDEF1u, 0x14u, dummy), (kHairG1m901, 0x563BDEF1u, 0x14u, dummy),
+            (kFaceG1m001, 0x563BDEF1u, 0x14u, dummy), (kFaceG1m901, 0x563BDEF1u, 0x14u, dummy),
+            (kHairSwg, 0x5C3E543Cu, 0x00u, dummy), (kFaceSwg, 0x5C3E543Cu, 0x00u, dummy),
+            (kTemplateKtid, 0x8E39AA37u, 0x00u, new byte[8]), (kTemplateG1t, 0xAFBEC60Cu, 0x04u, dummy),
+            (Doa6SingletonSet.ScnDbFk, 0x20A6A0BBu, 0x01u, scnBytes),
+            (Doa6SingletonSet.Ce1CommonFk, 0x20A6A0BBu, 0x01u, ce1Bytes),
+            (Doa6SingletonSet.CeFk, 0x20A6A0BBu, 0x01u, ceBytes),
+            (Doa6SingletonSet.MatEditorFk, 0x20A6A0BBu, 0x01u, matBytes),
+        });
+
+        var vanillaTsv = new List<string>();
+        var vanillaDeps = new JsonArray();
+        foreach (var (fk, bytes) in new[]
+        {
+            (Doa6SingletonSet.ScnDbFk, scnBytes),
+            (Doa6SingletonSet.Ce1CommonFk, ce1Bytes),
+            (Doa6SingletonSet.CeFk, ceBytes),
+            (Doa6SingletonSet.MatEditorFk, matBytes),
+        })
+        {
+            File.WriteAllBytes(Path.Combine(setDir, "vanilla", "data", $"0x{fk:x8}.file"), BuildTestContainer(bytes, 0x20A6A0BBu, fk));
+            vanillaTsv.Add($"fdata_package/data/0x{fk:x8}.file\tvanilla/data/0x{fk:x8}.file");
+            vanillaDeps.Add(new JsonObject { ["id"] = $"0x{fk:x}", ["sha256"] = Sha(bytes) });
+        }
+        File.WriteAllBytes(Path.Combine(setDir, "vanilla", "data", $"0x{kHairG1m901:x8}.file"), BuildTestContainer(dummy, 0x563BDEF1u, kHairG1m901));
+        File.WriteAllBytes(Path.Combine(setDir, "vanilla", "data", $"0x{kFaceG1m901:x8}.file"), BuildTestContainer(dummy, 0x563BDEF1u, kFaceG1m901));
+        File.WriteAllLines(Path.Combine(setDir, "vanilla.tsv"), vanillaTsv);
+        File.WriteAllText(Path.Combine(setDir, "layer2.tsv"), $"{hair001:x8}\tMultiSlotHair\tLayer2/0001_KOK_HAIR_001/redirects.tsv\n");
+        File.WriteAllText(Path.Combine(setDir, "private_models.json"),
+            """[{"mod":1,"slot":"KOK_HAIR_001","status":"isolated","models":{"KOK_HAIR_001":"KOK_HAIR_901","KOK_FACE_001":"KOK_FACE_901"}}]""");
+        File.WriteAllText(Path.Combine(setDir, "Layer2", "0001_KOK_HAIR_001", "mod.ini"),
+            "[General]\ntype = hair\nname = MultiSlotHair\n[Hair]\nslot = KOK_HAIR_001\n[Face]\nslot = KOK_FACE_001\n[PrivateModel]\nenabled = 1\ncount = 2\n");
+        File.WriteAllText(Path.Combine(setDir, "Layer2", "0001_KOK_HAIR_001", "redirects.tsv"),
+            $"fdata_package/data/0x{kHairG1m901:x8}.file\tvanilla/data/0x{kHairG1m901:x8}.file\nfdata_package/data/0x{kFaceG1m901:x8}.file\tvanilla/data/0x{kFaceG1m901:x8}.file\n");
+        File.WriteAllText(Path.Combine(setDir, "manifest.json"), new JsonObject
+        {
+            ["format"] = "LR Layer2 native-ID 0.2",
+            ["default"] = "vanilla",
+            ["mods"] = 1,
+            ["assets"] = new JsonArray
+            {
+                new JsonObject { ["mod"] = 1, ["id"] = $"0x{kHairG1m901:x}", ["slot"] = "KOK_HAIR_001", ["payload_sha256"] = Sha(dummy), ["vanilla_sha256"] = Sha(dummy) },
+                new JsonObject { ["mod"] = 1, ["id"] = $"0x{kFaceG1m901:x}", ["slot"] = "KOK_FACE_001", ["payload_sha256"] = Sha(dummy), ["vanilla_sha256"] = Sha(dummy) },
+            },
+            ["dependencies"] = vanillaDeps,
+        }.ToJsonString());
+
+        var modDir = Path.Combine(gameDir, "REDELBE_LR", "Layer2", "KOKORO", "MultiSlotHair");
+        Directory.CreateDirectory(Path.Combine(modDir, "Character"));
+        Directory.CreateDirectory(Path.Combine(modDir, "Material"));
+        File.WriteAllText(Path.Combine(modDir, "mod.ini"), "[General]\ntype = hair\nname = MultiSlotHair\n[Hair]\nslot = KOK_HAIR_001\n[Face]\nslot = KOK_FACE_001\n");
+        var customHairG1m = new byte[] { 0x48, 0x41, 0x49, 0x52 };
+        var customFaceG1m = new byte[] { 0x46, 0x41, 0x43, 0x45 };
+        var customFaceSwg = new byte[] { 0x53, 0x57, 0x47, 0x31 };
+        File.WriteAllBytes(Path.Combine(modDir, "Character", "KOK_HAIR_001.g1m"), customHairG1m);
+        File.WriteAllBytes(Path.Combine(modDir, "Character", "KOK_FACE_001.g1m"), customFaceG1m);
+        File.WriteAllBytes(Path.Combine(modDir, "Character", "KOK_FACE_001.swg"), customFaceSwg);
+        uint faceMatKtidFk = KatanaHash.HashFileName("face_custom_mat.ktid");
+        uint faceMatHash = KatanaHash.HashRaw("face_custom_mat");
+        File.WriteAllBytes(Path.Combine(modDir, "Material", "face_custom_mat.ktid"), new byte[8]);
+        File.WriteAllText(Path.Combine(modDir, "Character", "KOK_FACE_001.dokpatch.json"), $$"""
+        {
+          "schemaVersion": 1,
+          "format": "kashira-dok-patch",
+          "slotName": "KOK_FACE_001",
+          "slotKind": "Face",
+          "templateSlotName": "KOK_FACE_001",
+          "templateMaterialSlot": 0,
+          "ceTextures": [],
+          "matTextures": [],
+          "newMaterials": [
+            {
+              "name": "face_custom_mat",
+              "nameHash": "0x{{faceMatHash:x8}}",
+              "ktidFileKtid": "0x{{faceMatKtidFk:x8}}"
+            }
+          ]
+        }
+        """);
+
+        var (mods, _, _, _) = Layer2Scanner.Scan(gameDir);
+        var mod = Assert.Single(mods);
+        Assert.True(mod.NeedsExtendedSupport);
+        Assert.Equal(new[] { "KOK_HAIR_001", "KOK_FACE_001" }, mod.TargetSlots);
+
+        using var live = LiveFdataReader.Open(gameDir)!;
+        RedelbeSetEditor.ApplyExtendedMods(gameDir, setDir, mods, live);
+
+        Assert.Equal(customHairG1m, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{kHairG1m901:x8}.file")));
+        Assert.Equal(customFaceG1m, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{kFaceG1m901:x8}.file")));
+
+        var ceDb = SingletonDb.Parse(Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{Doa6SingletonSet.CeFk:x8}.file")));
+        uint newFaceSwgFk = ceDb.Find(0x9202)!.ReadU32(0xB4840ACA);
+        Assert.NotEqual(kFaceSwg, newFaceSwgFk);
+        Assert.Equal(customFaceSwg, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{newFaceSwgFk:x8}.file")));
+
+        var ce1Db = SingletonDb.Parse(Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{Doa6SingletonSet.Ce1CommonFk:x8}.file")));
+        Assert.DoesNotContain(faceMatHash, ce1Db.Find(0x9101)!.ReadU32Array(Doa6SingletonSet.P_Mc_NameArr));
+        Assert.Contains(faceMatHash, ce1Db.Find(0x9102)!.ReadU32Array(Doa6SingletonSet.P_Mc_NameArr));
+    }
+
+    [Fact]
+    public void SetEditor_CustomKtidWithNamedG1tWithoutDokPatch_SynthesizesAndIsolatesTexCtx()
+    {
+        var gameDir = Path.Combine(_tempRoot, "game_custom_ktid_g1t");
+        var setDir = Path.Combine(gameDir, "REDELBE_LR", "sets", "test_custom_ktid_g1t");
+        Directory.CreateDirectory(Path.Combine(setDir, "Layer2", "0001_MAR_COS_001", "data"));
+        Directory.CreateDirectory(Path.Combine(setDir, "Layer2", "0002_MAR_COS_002", "data"));
+
+        uint cos001 = KatanaHash.HashRaw("MAR_COS_001"), cos901 = KatanaHash.HashRaw("MAR_COS_901");
+        uint cos002 = KatanaHash.HashRaw("MAR_COS_002"), cos902 = KatanaHash.HashRaw("MAR_COS_902");
+        const uint kG1m001 = 0x20003001, kG1m901 = 0x0FA93001;
+        const uint kG1m002 = 0x20004001, kG1m902 = 0x0FA94001;
+        const uint kMtl001 = 0x20003002, kGrp001 = 0x20003003, kOidex001 = 0x20003004, kKtid001 = 0x20003005, kSwg001 = 0x20003006;
+        const uint kTemplateG1t = 0x20009010, kTemplateTexOid = 0x30009010;
+        var dummy = new byte[] { 1, 2, 3, 4 };
+
+        var scnBytes = BuildDok(MakeScnRoot(0x100,
+            new[] { "MAR_COS_001", "MAR_COS_901", "MAR_COS_002", "MAR_COS_902" },
+            new[] { cos001, cos901, cos002, cos902 }));
+        var ce1Bytes = BuildDok(
+            MakeCs(cos001, 1, new[] { 0x3001u }, 0x1101),
+            MakeMc(0x1101, 0x2001, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }),
+            MakeCs(cos901, 1, new[] { 0x3001u }, 0x9101),
+            MakeMc(0x9101, 0x9201, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }),
+            MakeCs(cos002, 1, new[] { 0x3001u }, 0x1102),
+            MakeMc(0x1102, 0x2002, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }),
+            MakeCs(cos902, 1, new[] { 0x3001u }, 0x9102),
+            MakeMc(0x9102, 0x9202, new[] { 0x11111111u }, new[] { 0x11111111u, 0x3001u }));
+        var ceBytes = BuildDok(
+            MakeTbc(0x2101, kKtid001), MakeDm(0x2001, kG1m001, kGrp001, kMtl001, kOidex001, 0x2101, kSwg001),
+            MakeTbc(0x9211, kKtid001), MakeDm(0x9201, kG1m901, kGrp001, kMtl001, kOidex001, 0x9211, kSwg001),
+            MakeTbc(0x2102, kKtid001), MakeDm(0x2002, kG1m002, kGrp001, kMtl001, kOidex001, 0x2102, kSwg001),
+            MakeTbc(0x9212, kKtid001), MakeDm(0x9202, kG1m902, kGrp001, kMtl001, kOidex001, 0x9212, kSwg001));
+        var matBytes = BuildDok(
+            MakeTex(kTemplateTexOid, kTemplateG1t),
+            MakeTbc(0x3101, kKtid001), MakeMbe(0x3001, 0x3101));
+
+        WriteSyntheticRdb(gameDir, setDir, new (uint, uint, uint, byte[])[]
+        {
+            (kG1m001, 0x563BDEF1u, 0x14u, dummy), (kG1m901, 0x563BDEF1u, 0x14u, dummy),
+            (kG1m002, 0x563BDEF1u, 0x14u, dummy), (kG1m902, 0x563BDEF1u, 0x14u, dummy),
+            (kMtl001, 0xB340861Au, 0x00u, BuildMtl(0x11111111u)),
+            (kKtid001, 0x8E39AA37u, 0x00u, new byte[8]), (kTemplateG1t, 0xAFBEC60Cu, 0x04u, dummy),
+            (Doa6SingletonSet.ScnDbFk, 0x20A6A0BBu, 0x01u, scnBytes),
+            (Doa6SingletonSet.Ce1CommonFk, 0x20A6A0BBu, 0x01u, ce1Bytes),
+            (Doa6SingletonSet.CeFk, 0x20A6A0BBu, 0x01u, ceBytes),
+            (Doa6SingletonSet.MatEditorFk, 0x20A6A0BBu, 0x01u, matBytes),
+        });
+
+        var vanillaTsv = new List<string>();
+        var vanillaDeps = new JsonArray();
+        foreach (var (fk, bytes) in new[]
+        {
+            (Doa6SingletonSet.ScnDbFk, scnBytes),
+            (Doa6SingletonSet.Ce1CommonFk, ce1Bytes),
+            (Doa6SingletonSet.CeFk, ceBytes),
+            (Doa6SingletonSet.MatEditorFk, matBytes),
+        })
+        {
+            File.WriteAllBytes(Path.Combine(setDir, "vanilla", "data", $"0x{fk:x8}.file"), BuildTestContainer(bytes, 0x20A6A0BBu, fk));
+            vanillaTsv.Add($"fdata_package/data/0x{fk:x8}.file\tvanilla/data/0x{fk:x8}.file");
+            vanillaDeps.Add(new JsonObject { ["id"] = $"0x{fk:x}", ["sha256"] = Sha(bytes) });
+        }
+        File.WriteAllBytes(Path.Combine(setDir, "vanilla", "data", $"0x{kG1m901:x8}.file"), BuildTestContainer(dummy, 0x563BDEF1u, kG1m901));
+        File.WriteAllBytes(Path.Combine(setDir, "vanilla", "data", $"0x{kG1m902:x8}.file"), BuildTestContainer(dummy, 0x563BDEF1u, kG1m902));
+        File.WriteAllLines(Path.Combine(setDir, "vanilla.tsv"), vanillaTsv);
+        File.WriteAllText(Path.Combine(setDir, "layer2.tsv"),
+            $"{cos001:x8}\tModOne\tLayer2/0001_MAR_COS_001/redirects.tsv\n{cos002:x8}\tModTwo\tLayer2/0002_MAR_COS_002/redirects.tsv\n");
+        File.WriteAllText(Path.Combine(setDir, "private_models.json"),
+            """[{"mod":1,"slot":"MAR_COS_001","status":"isolated","models":{"MAR_COS_001":"MAR_COS_901"}},{"mod":2,"slot":"MAR_COS_002","status":"isolated","models":{"MAR_COS_002":"MAR_COS_902"}}]""");
+        File.WriteAllText(Path.Combine(setDir, "Layer2", "0001_MAR_COS_001", "mod.ini"), "[General]\ntype = costume\nname = ModOne\n[Costume]\nslot = MAR_COS_001\n[PrivateModel]\nenabled = 1\ncount = 1\n");
+        File.WriteAllText(Path.Combine(setDir, "Layer2", "0002_MAR_COS_002", "mod.ini"), "[General]\ntype = costume\nname = ModTwo\n[Costume]\nslot = MAR_COS_002\n[PrivateModel]\nenabled = 1\ncount = 1\n");
+        File.WriteAllText(Path.Combine(setDir, "Layer2", "0001_MAR_COS_001", "redirects.tsv"), $"fdata_package/data/0x{kG1m901:x8}.file\tvanilla/data/0x{kG1m901:x8}.file\n");
+        File.WriteAllText(Path.Combine(setDir, "Layer2", "0002_MAR_COS_002", "redirects.tsv"), $"fdata_package/data/0x{kG1m902:x8}.file\tvanilla/data/0x{kG1m902:x8}.file\n");
+        File.WriteAllText(Path.Combine(setDir, "manifest.json"), new JsonObject
+        {
+            ["format"] = "LR Layer2 native-ID 0.2",
+            ["default"] = "vanilla",
+            ["mods"] = 2,
+            ["assets"] = new JsonArray
+            {
+                new JsonObject { ["mod"] = 1, ["id"] = $"0x{kG1m901:x}", ["slot"] = "MAR_COS_001", ["payload_sha256"] = Sha(dummy), ["vanilla_sha256"] = Sha(dummy) },
+                new JsonObject { ["mod"] = 2, ["id"] = $"0x{kG1m902:x}", ["slot"] = "MAR_COS_002", ["payload_sha256"] = Sha(dummy), ["vanilla_sha256"] = Sha(dummy) },
+            },
+            ["dependencies"] = vanillaDeps,
+        }.ToJsonString());
+
+        uint sharedTexOid = KatanaHash.HashRaw("CE1ResourceStaticTexture\uFF3Bcustom_shared_tex\uFF3D");
+        byte[] ktidPair = new byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(ktidPair.AsSpan(4), sharedTexOid);
+
+        var mod1Dir = Path.Combine(gameDir, "REDELBE_LR", "Layer2", "MARIE", "ModOne");
+        Directory.CreateDirectory(Path.Combine(mod1Dir, "Character"));
+        Directory.CreateDirectory(Path.Combine(mod1Dir, "Material"));
+        var g1tBytes1 = new byte[] { 0x47, 0x31, 0x54, 0x01 };
+        File.WriteAllText(Path.Combine(mod1Dir, "mod.ini"), "[General]\ntype = costume\nname = ModOne\n[Costume]\nslot = MAR_COS_001\n");
+        File.WriteAllBytes(Path.Combine(mod1Dir, "Character", "MAR_COS_001.mtl"), BuildMtl(0x11111111u, KatanaHash.HashRaw("custom_mat1")));
+        File.WriteAllBytes(Path.Combine(mod1Dir, "Material", "custom_mat1.ktid"), ktidPair);
+        File.WriteAllBytes(Path.Combine(mod1Dir, "Material", "custom_shared_tex.g1t"), g1tBytes1);
+
+        var mod2Dir = Path.Combine(gameDir, "REDELBE_LR", "Layer2", "MARIE", "ModTwo");
+        Directory.CreateDirectory(Path.Combine(mod2Dir, "Character"));
+        Directory.CreateDirectory(Path.Combine(mod2Dir, "Material"));
+        var g1tBytes2 = new byte[] { 0x47, 0x31, 0x54, 0x02 };
+        File.WriteAllText(Path.Combine(mod2Dir, "mod.ini"), "[General]\ntype = costume\nname = ModTwo\n[Costume]\nslot = MAR_COS_002\n");
+        File.WriteAllBytes(Path.Combine(mod2Dir, "Character", "MAR_COS_002.mtl"), BuildMtl(0x11111111u, KatanaHash.HashRaw("custom_mat2")));
+        File.WriteAllBytes(Path.Combine(mod2Dir, "Material", "custom_mat2.ktid"), ktidPair);
+        File.WriteAllBytes(Path.Combine(mod2Dir, "Material", "custom_shared_tex.g1t"), g1tBytes2);
+
+        var (mods, _, _, _) = Layer2Scanner.Scan(gameDir);
+        Assert.Equal(2, mods.Count);
+        Assert.All(mods, m => Assert.True(m.NeedsExtendedSupport));
+
+        using var live = LiveFdataReader.Open(gameDir)!;
+        RedelbeSetEditor.ApplyExtendedMods(gameDir, setDir, mods, live);
+
+        var matDb = SingletonDb.Parse(Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{Doa6SingletonSet.MatEditorFk:x8}.file")));
+        var origTexCtx = matDb.Find(sharedTexOid);
+        Assert.NotNull(origTexCtx);
+        uint fk1 = origTexCtx!.ReadU32(Doa6SingletonSet.P_Tex_G1t);
+        Assert.Equal(g1tBytes1, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{fk1:x8}.file")));
+
+        var kt2Fk = KatanaHash.HashFileName("custom_mat2.ktid");
+        var kt2Bytes = Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{kt2Fk:x8}.file"));
+        uint remappedTexOid = BinaryPrimitives.ReadUInt32LittleEndian(kt2Bytes.AsSpan(4));
+        Assert.NotEqual(sharedTexOid, remappedTexOid);
+        var remappedTexCtx = matDb.Find(remappedTexOid);
+        Assert.NotNull(remappedTexCtx);
+        uint fk2 = remappedTexCtx!.ReadU32(Doa6SingletonSet.P_Tex_G1t);
+        Assert.NotEqual(fk1, fk2);
+        Assert.Equal(g1tBytes2, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{fk2:x8}.file")));
+    }
+
+    private static byte[] BuildMtl(params uint[] nameHashes)
+    {
+        var buf = new byte[0x10 + nameHashes.Length * 12];
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0x00), (uint)nameHashes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0x04), (uint)nameHashes.Length);
+        for (int i = 0; i < nameHashes.Length; i++)
+        {
+            int off = 0x10 + i * 12;
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off), nameHashes[i]);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off + 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off + 8), (uint)i);
+        }
+        return buf;
+    }
+
+    private static void WriteSyntheticRdb(
+        string gameDir,
+        string? setDir,
+        IReadOnlyList<(uint Fk, uint Tid, uint Etype, byte[] Payload)> entries)
+    {
+        var fdataDir = Path.Combine(gameDir, "fdata_package");
+        Directory.CreateDirectory(fdataDir);
+        const uint fdataHash = 0x1234567A;
+        var contBuf = new MemoryStream();
+        var rdbMs = new MemoryStream();
+        var rdbHdr = new byte[0x20];
+        "_DRK0000"u8.CopyTo(rdbHdr);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdbHdr.AsSpan(0x08), 0x20);
+        "data/\0\0\0"u8.CopyTo(rdbHdr.AsSpan(0x18));
+        rdbMs.Write(rdbHdr);
+
+        var sorted = entries.OrderBy(e => e.Fk).ToList();
+        foreach (var (fk, tid, etype, payload) in sorted)
+        {
+            long off = contBuf.Position;
+            var block = BuildTestContainer(payload, tid, fk);
+            contBuf.Write(block);
+
+            var entry = new byte[72];
+            "IDRK0000"u8.CopyTo(entry);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry.AsSpan(0x08), 69);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry.AsSpan(0x10), 13);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry.AsSpan(0x18), (ulong)payload.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x20), etype);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x24), fk);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x28), tid);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(0x2C), 0x00020000u);
+            int meta = 69 - 13;
+            BinaryPrimitives.WriteUInt16LittleEndian(entry.AsSpan(meta), 3073);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(meta + 2), (uint)off);
+            BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(meta + 6), (uint)block.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(entry.AsSpan(meta + 10), 0);
+            rdbMs.Write(entry);
+        }
+
+        File.WriteAllBytes(Path.Combine(fdataDir, RdxFile.FdataName(fdataHash)), contBuf.ToArray());
+        var rdxBuf = new byte[8];
+        BinaryPrimitives.WriteUInt16LittleEndian(rdxBuf.AsSpan(2), 0xFFFF);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdxBuf.AsSpan(4), fdataHash);
+        File.WriteAllBytes(Path.Combine(fdataDir, "root.rdx"), rdxBuf);
+
+        var rdbBytes = rdbMs.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(rdbBytes.AsSpan(0x10), (uint)sorted.Count);
+        File.WriteAllBytes(Path.Combine(fdataDir, "root.rdb"), rdbBytes);
+
+        if (!string.IsNullOrEmpty(setDir))
+        {
+            Directory.CreateDirectory(Path.Combine(setDir, "overlay"));
+            Directory.CreateDirectory(Path.Combine(setDir, "vanilla", "data"));
+            File.WriteAllBytes(Path.Combine(setDir, "overlay", "root.rdb"), rdbBytes);
+        }
+    }
+
     private static byte[] MakeMbe(uint oid, uint tbc) => BuildIdok(oid, Doa6SingletonSet.T_Mbe, (5u, Doa6SingletonSet.P_Dm_TbcObj, 1, U32(tbc)));
     private static byte[] MakeTbc(uint oid, uint ktid) => BuildIdok(oid, Doa6SingletonSet.T_Tbc, (5u, Doa6SingletonSet.P_Tbc_Ktid, 1, U32(ktid)));
     private static byte[] MakeTex(uint oid, uint g1t) => BuildIdok(oid, Doa6SingletonSet.T_TexCtx, (5u, Doa6SingletonSet.P_Tex_G1t, 1, U32(g1t)));
