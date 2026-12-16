@@ -8,7 +8,7 @@ namespace RedelbeLrSync;
 
 public static class Program
 {
-    private const string ExtendedVersion = "redelbe-lr-sync-ext-v1";
+    private const string ExtendedVersion = "redelbe-lr-sync-ext-v2";
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public static int Main(string[] args)

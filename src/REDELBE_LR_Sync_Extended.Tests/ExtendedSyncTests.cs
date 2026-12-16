@@ -74,7 +74,7 @@ public sealed class ExtendedSyncTests : IDisposable
         Directory.CreateDirectory(Path.Combine(setDir, "Layer2", "0002_MAR_HAIR_001", "data"));
 
         // Minimal synthetic DOKs with MAR_HAIR_001 (0x1000), MAR_HAIR_901 (0x9001), MAR_HAIR_902 (0x9002)
-        const uint kG1m001 = 0x20000001, kMtl001 = 0x20000002, kGrp001 = 0x20000003, kOidex001 = 0x20000004, kBaseKtid001 = 0x20000005, kSwg001 = 0x20000006;
+        const uint kG1m001 = 0x20000001, kMtl001 = 0x20000002, kGrp001 = 0x20000003, kOidex001 = 0x20000004, kBaseKtid001 = 0x20000005, kSwg001 = 0x20000006, kRigbin001 = 0x20000007, kMud001 = 0x20000008;
         const uint kG1m901 = 0x0FA90001, kMtl901 = 0x0FA90002, kGrp901 = 0x0FA90003, kOidex901 = 0x0FA90004, kBaseKtid901 = 0x0FA90005;
         const uint kG1m902 = 0x0FA90011, kMtl902 = 0x0FA90012, kGrp902 = 0x0FA90013, kOidex902 = 0x0FA90014, kBaseKtid902 = 0x0FA90015;
         Assert.True(KatanaHash.TryResolveFileKtid("MAR_HAIR_001.oid", out uint actualOidFk, out _, out _));
@@ -101,6 +101,8 @@ public sealed class ExtendedSyncTests : IDisposable
             (kOidex001, 0xE6A3C3BB, 0x00, rawDummy),
             (kBaseKtid001, 0x8E39AA37, 0x00, new byte[8]),
             (kSwg001, 0x5C3E543C, 0x00, rawDummy),
+            (kRigbin001, 0x27BC54B7, 0x00, rawDummy),
+            (kMud001, 0x20A6A0BB, 0x01, rawDummy),
             (actualOidFk, 0x1AB40AE8, 0x00, new byte[] { 9, 9, 9, 9 }),
             (0x21000001, 0xAFBEC60C, 0x08, rawDummy), // g1t template
             (Doa6SingletonSet.ScnDbFk, 0x20A6A0BB, 0x01, Array.Empty<byte>()),
@@ -179,12 +181,12 @@ public sealed class ExtendedSyncTests : IDisposable
             MakeMc(0x9102, 0x9202, new uint[] { 0x11111111 }, new uint[] { 0x11111111, 0x3002 }));
         var ceBytes = BuildDok(
             MakeTbc(0x2010, kBaseKtid001),
-            MakeDm(0x2000, kG1m001, kGrp001, kMtl001, kOidex001, 0x2010, kSwg001),
+            MakeDm(0x2000, kG1m001, kGrp001, kMtl001, kOidex001, 0x2010, kSwg001, kRigbin001, kMud001),
             MakeTex(0x2100, 0x21000001),
             MakeTbc(0x9211, kBaseKtid901),
-            MakeDm(0x9201, kG1m901, kGrp901, kMtl901, kOidex901, 0x9211, kSwg001),
+            MakeDm(0x9201, kG1m901, kGrp901, kMtl901, kOidex901, 0x9211, kSwg001, kRigbin001, kMud001),
             MakeTbc(0x9212, kBaseKtid902),
-            MakeDm(0x9202, kG1m902, kGrp902, kMtl902, kOidex902, 0x9212, kSwg001));
+            MakeDm(0x9202, kG1m902, kGrp902, kMtl902, kOidex902, 0x9212, kSwg001, kRigbin001, kMud001));
         var matBytes = BuildDok(
             MakeTbc(0x3100, kBaseKtid001),
             MakeMbe(0x3000, 0x3100),
@@ -266,6 +268,24 @@ public sealed class ExtendedSyncTests : IDisposable
         Assert.NotEqual(kSwg001, swg902);
         Assert.NotEqual(swg901, swg902);
 
+        // Isolated .rigbin and .mud(.kidsobjdb): vanilla 0x2000 stays untouched, 901 & 902 get distinct new FKs
+        Assert.Equal(kRigbin001, updatedCe.Find(0x2000)!.ReadU32(0x1B4FF321));
+        Assert.Equal(kMud001, updatedCe.Find(0x2000)!.ReadU32(0x2B6EB4F6));
+        uint rigbin901 = updatedCe.Find(0x9201)!.ReadU32(0x1B4FF321);
+        uint rigbin902 = updatedCe.Find(0x9202)!.ReadU32(0x1B4FF321);
+        Assert.NotEqual(kRigbin001, rigbin901);
+        Assert.NotEqual(kRigbin001, rigbin902);
+        Assert.NotEqual(rigbin901, rigbin902);
+        uint mud901 = updatedCe.Find(0x9201)!.ReadU32(0x2B6EB4F6);
+        uint mud902 = updatedCe.Find(0x9202)!.ReadU32(0x2B6EB4F6);
+        Assert.NotEqual(kMud001, mud901);
+        Assert.NotEqual(kMud001, mud902);
+        Assert.NotEqual(mud901, mud902);
+        Assert.Equal(new byte[] { 0xA1, 0xA2, 0xA3, 0xA4 }, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{rigbin901:x8}.file")));
+        Assert.Equal(new byte[] { 0xB1, 0xB2, 0xB3, 0xB4 }, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{rigbin902:x8}.file")));
+        Assert.Equal(new byte[] { 0xA1, 0xA2, 0xA3, 0xA4, 0x55 }, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{mud901:x8}.file")));
+        Assert.Equal(new byte[] { 0xB1, 0xB2, 0xB3, 0xB4, 0x55 }, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{mud902:x8}.file")));
+
         // Collision on ModB's mat TexCtx OID (0x55550002) should remap ModB's Material ktid safely to a new TexCtx!
         var mrnh901 = updatedCe1.Find(0x9101)!.ReadU32Array(Doa6SingletonSet.P_Mc_Mrnh);
         var mrnh902 = updatedCe1.Find(0x9102)!.ReadU32Array(Doa6SingletonSet.P_Mc_Mrnh);
@@ -282,9 +302,11 @@ public sealed class ExtendedSyncTests : IDisposable
         Assert.Equal(new byte[] { 0xAA, 1, 2, 3 }, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{g1tA:x8}.file")));
         Assert.Equal(new byte[] { 0xBB, 4, 5, 6 }, Unwrap(Path.Combine(setDir, "vanilla", "data", $"0x{g1tB:x8}.file")));
 
-        // Check IDRK header length of isolated .ktid, .swg, and redirected .oid matches overlay/root.rdb (56 bytes, not padded to 88)
+        // Check IDRK header length of isolated .ktid, .swg, .rigbin, .mud, and redirected .oid matches overlay/root.rdb (56 bytes, not padded to 88)
         Assert.Equal(56L, GetIdrkHeaderSize(Path.Combine(setDir, "vanilla", "data", $"0x{ktidFkA:x8}.file")));
         Assert.Equal(56L, GetIdrkHeaderSize(Path.Combine(setDir, "vanilla", "data", $"0x{swg901:x8}.file")));
+        Assert.Equal(56L, GetIdrkHeaderSize(Path.Combine(setDir, "vanilla", "data", $"0x{rigbin901:x8}.file")));
+        Assert.Equal(56L, GetIdrkHeaderSize(Path.Combine(setDir, "vanilla", "data", $"0x{mud901:x8}.file")));
         Assert.Equal(56L, GetIdrkHeaderSize(Path.Combine(setDir, "vanilla", "data", $"0x{actualOidFk:x8}.file")));
         Assert.Equal(56L, GetIdrkHeaderSize(Path.Combine(setDir, "Layer2", "0001_MAR_HAIR_001", "data", $"0x{actualOidFk:x8}.file")));
 
@@ -458,6 +480,8 @@ public sealed class ExtendedSyncTests : IDisposable
         File.WriteAllText(Path.Combine(dir, "mod.ini"), $"[General]\nname = {name}\n[Hair]\nslot = MAR_HAIR_001\n");
         File.WriteAllBytes(Path.Combine(dir, "Character", "MAR_HAIR_001.g1m"), new byte[] { 10, 20, 30, 40 });
         File.WriteAllBytes(Path.Combine(dir, "Character", "MAR_HAIR_001.swg"), swgBytes);
+        File.WriteAllBytes(Path.Combine(dir, "Character", "MAR_HAIR_001.rigbin"), swgBytes);
+        File.WriteAllBytes(Path.Combine(dir, "Character", "MAR_HAIR_001.mud.kidsobjdb"), swgBytes.Concat(new byte[] { 0x55 }).ToArray());
         File.WriteAllBytes(Path.Combine(dir, "Character", "MAR_HAIR_001.oid"), swgBytes);
         File.WriteAllBytes(Path.Combine(dir, "Material", "0x77770001.g1t"), g1tBytes);
         var matKtid = new byte[8];
@@ -550,14 +574,21 @@ public sealed class ExtendedSyncTests : IDisposable
             (5u, Doa6SingletonSet.P_Mc_Mrnh, mrnh.Length, mb));
     }
 
-    private static byte[] MakeDm(uint oid, uint g1m, uint grp, uint mtl, uint oidex, uint tbc, uint swg) =>
-        BuildIdok(oid, Doa6SingletonSet.T_Dm,
+    private static byte[] MakeDm(uint oid, uint g1m, uint grp, uint mtl, uint oidex, uint tbc, uint swg, uint rigbin = 0, uint mud = 0)
+    {
+        var props = new List<(uint, uint, int, byte[])>
+        {
             (5u, Doa6SingletonSet.P_Dm_G1m, 1, U32(g1m)),
             (5u, Doa6SingletonSet.P_Dm_Grp, 1, U32(grp)),
             (5u, Doa6SingletonSet.P_Dm_Mtl, 1, U32(mtl)),
             (5u, Doa6SingletonSet.P_Dm_Oidex, 1, U32(oidex)),
             (5u, Doa6SingletonSet.P_Dm_TbcObj, 1, U32(tbc)),
-            (5u, 0xB4840ACA, 1, U32(swg)));
+            (5u, 0xB4840ACA, 1, U32(swg)),
+        };
+        if (rigbin != 0) props.Add((5u, 0x1B4FF321, 1, U32(rigbin)));
+        if (mud != 0) props.Add((5u, 0x2B6EB4F6, 1, U32(mud)));
+        return BuildIdok(oid, Doa6SingletonSet.T_Dm, props.ToArray());
+    }
 
     [Fact]
     public void DokPatch_SupportsCrossSlotTemplateAndRigbinCompanion()
@@ -567,6 +598,7 @@ public sealed class ExtendedSyncTests : IDisposable
         Directory.CreateDirectory(Path.Combine(dokDir, "Material"));
         File.WriteAllText(Path.Combine(dokDir, "mod.ini"), "[General]\ntype = costume\nname = BlenderMod\n[Costume]\nslot = \"KAS_COS_009\"\n");
         File.WriteAllBytes(Path.Combine(dokDir, "Character", "KAS_COS_009.rigbin"), new byte[] { 1, 2, 3, 4 });
+        File.WriteAllBytes(Path.Combine(dokDir, "Character", "KAS_COS_009.mud.kidsobjdb"), new byte[] { 5, 6, 7, 8 });
         File.WriteAllText(Path.Combine(dokDir, "Character", "KAS_COS_009.dokpatch.json"), """
         {
           "schemaVersion": 1,
@@ -598,6 +630,7 @@ public sealed class ExtendedSyncTests : IDisposable
         var dp = Assert.Single(mod.DokPatches);
         Assert.Equal("AYA_COS_001", dp.NewMaterials[0].TemplateSlotName);
         Assert.Contains(mod.Files, f => f.ExtensionLower == ".rigbin");
+        Assert.Contains(mod.Files, f => f.FileName.EndsWith(".mud.kidsobjdb", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

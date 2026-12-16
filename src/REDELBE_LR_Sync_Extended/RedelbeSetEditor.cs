@@ -11,6 +11,7 @@ public static class RedelbeSetEditor
 {
     private const uint P_Dm_Swg = 0xB4840ACA;
     private const uint P_Dm_Rigbin = 0x1B4FF321;
+    private const uint P_Dm_Mud = 0x2B6EB4F6;
     private const uint PropRsDefaultMis = 0x5EDA237Eu;
     private const uint ExternalOverlayFlags = 0x00020000u;
     private const ushort ExternalExtFlag = 3073; // 0x0C01
@@ -216,10 +217,12 @@ public static class RedelbeSetEditor
         foreach (var f in mod.Files)
         {
             if (f.ExtensionLower == ".dokpatch.json") continue;
-            string stem = Path.GetFileNameWithoutExtension(f.FileName);
-            if (IsSlotCompanion(stem, baseSlot) && f.ExtensionLower is ".g1m" or ".grp" or ".mtl" or ".oidex" or ".ktid" or ".swg" or ".oid" or ".rigbin")
+            string normName = KatanaHash.NormalizeRawDbFileName(f.FileName);
+            string normExt = Path.GetExtension(normName).ToLowerInvariant();
+            string stem = Path.GetFileNameWithoutExtension(normName);
+            if (IsSlotCompanion(stem, baseSlot) && normExt is ".g1m" or ".grp" or ".mtl" or ".oidex" or ".ktid" or ".swg" or ".oid" or ".rigbin" or ".mud")
             {
-                slotCompanions[f.ExtensionLower] = f;
+                slotCompanions[normExt] = f;
                 continue;
             }
             if (f.ExtensionLower == ".ktid")
@@ -385,7 +388,7 @@ public static class RedelbeSetEditor
             }
         }
 
-        // 3. Apply Slot companion files (.g1m, .grp, .mtl, .oidex, .ktid, .swg, .oid)
+        // 3. Apply Slot companion files (.g1m, .grp, .mtl, .oidex, .ktid, .swg, .rigbin, .mud, .oid)
         foreach (var (ext, entry) in slotCompanions)
         {
             var bytes = File.ReadAllBytes(entry.FullPath);
@@ -413,15 +416,22 @@ public static class RedelbeSetEditor
                         }
                         break;
                     case ".swg":
-                        uint curSwgFk = dm.ReadU32(P_Dm_Swg);
-                        uint newSwgFk = AllocFk(ctx);
-                        RegisterNewVanillaOverlayAsset(ctx, newSwgFk, "swg", bytes, curSwgFk != 0 ? curSwgFk : null);
-                        dm.SetOrAddU32(P_Dm_Swg, 5u, newSwgFk);
+                    case ".rigbin":
+                    case ".mud":
+                    {
+                        uint propKtid = ext switch
+                        {
+                            ".swg" => P_Dm_Swg,
+                            ".rigbin" => P_Dm_Rigbin,
+                            _ => P_Dm_Mud,
+                        };
+                        uint curFk = dm.ReadU32(propKtid);
+                        uint newFk = AllocFk(ctx);
+                        RegisterNewVanillaOverlayAsset(ctx, newFk, ext.TrimStart('.'), bytes, curFk != 0 ? curFk : null);
+                        dm.SetOrAddU32(propKtid, 5u, newFk);
                         ctx.DirtyDoks.Add(Doa6SingletonSet.CeFk);
                         break;
-                    case ".rigbin":
-                        UpdatePrivateOrRedirectedSlotAsset(ctx, modNumber, baseSlot, dm.ReadU32(P_Dm_Rigbin), "rigbin", bytes, modRedirects, modRedirectRelBase);
-                        break;
+                    }
                     case ".oid":
                         if (KatanaHash.TryResolveFileKtid($"{baseSlot}.oid", out uint oidFk, out _, out _) &&
                             ctx.OverlayRdb.Find(oidFk) is not null)
@@ -442,6 +452,7 @@ public static class RedelbeSetEditor
                     ".ktid" => dmBaseKtidFk != 0 ? dmBaseKtidFk : (KatanaHash.TryResolveFileKtid($"{baseSlot}.ktid", out var kf, out _, out _) ? kf : 0),
                     ".swg" => dm.ReadU32(P_Dm_Swg) is uint sw && sw != 0 ? sw : (KatanaHash.TryResolveFileKtid($"{baseSlot}.swg", out var sf, out _, out _) ? sf : 0),
                     ".rigbin" => dm.ReadU32(P_Dm_Rigbin) is uint rb && rb != 0 ? rb : (KatanaHash.TryResolveFileKtid($"{baseSlot}.rigbin", out var rbf, out _, out _) ? rbf : 0),
+                    ".mud" => dm.ReadU32(P_Dm_Mud) is uint md && md != 0 ? md : (KatanaHash.TryResolveFileKtid($"{baseSlot}.mud", out var mdf, out _, out _) ? mdf : 0),
                     ".oid" => KatanaHash.TryResolveFileKtid($"{baseSlot}.oid", out var ofk, out _, out _) ? ofk : 0,
                     _ => 0,
                 };
@@ -759,10 +770,9 @@ public static class RedelbeSetEditor
 
         var templateEntry = ctx.OverlayRdb.FindByType(typeKtid)
                             ?? throw new InvalidDataException($"No RDB template entry for type 0x{typeKtid:X8} ({extNoDot})");
+        var metaEntry = (prefixTemplateFk.HasValue ? ctx.OverlayRdb.Find(prefixTemplateFk.Value) : null) ?? templateEntry;
 
-        byte[] prefix = prefixTemplateFk.HasValue && ctx.OverlayRdb.Find(prefixTemplateFk.Value) is { } pEntry
-            ? SliceTemplatePrefixFromRdb(ctx.OverlayRdb, pEntry)
-            : SliceTemplatePrefixFromRdb(ctx.OverlayRdb, templateEntry);
+        byte[] prefix = SliceTemplatePrefixFromRdb(ctx.OverlayRdb, metaEntry);
 
         var container = BuildUncompressedContainer(rawPayload, prefix, fk);
         var relVanilla = $"vanilla/data/0x{fk:x8}.file";
@@ -771,10 +781,10 @@ public static class RedelbeSetEditor
         File.WriteAllBytes(fullVanilla, container);
 
         var rdbBlob = ctx.OverlayRdb.BuildClonedEntry(
-            templateEntry, fk, templateEntry.FdataId, templateEntry.FdataOffset, container.Length, rawPayload.Length);
-        int metaStart = (int)(templateEntry.EntrySize - templateEntry.DataSize);
+            metaEntry, fk, metaEntry.FdataId, metaEntry.FdataOffset, container.Length, rawPayload.Length);
+        int metaStart = (int)(metaEntry.EntrySize - metaEntry.DataSize);
         BinaryPrimitives.WriteUInt16LittleEndian(rdbBlob.AsSpan(metaStart), ExternalExtFlag);
-        BinaryPrimitives.WriteUInt32LittleEndian(rdbBlob.AsSpan(0x2C), (templateEntry.Flags & ~(0x3Fu << 20)) | ExternalOverlayFlags);
+        BinaryPrimitives.WriteUInt32LittleEndian(rdbBlob.AsSpan(0x2C), (metaEntry.Flags & ~(0x3Fu << 20)) | ExternalOverlayFlags);
 
         if (ctx.PendingNewRdbIds.Add(fk))
             ctx.PendingNewRdbEntries.Add((fk, rdbBlob));

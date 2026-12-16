@@ -217,7 +217,8 @@ public static class Layer2Scanner
 
         foreach (var f in mod.Files)
         {
-            if (f.ExtensionLower is ".ktid" or ".oid" or ".swg")
+            string normExt = System.IO.Path.GetExtension(Kashira.Core.Formats.KatanaHash.NormalizeRawDbFileName(f.FileName)).ToLowerInvariant();
+            if (f.ExtensionLower is ".ktid" or ".oid" or ".swg" or ".rigbin" || normExt is ".swg" or ".rigbin" or ".mud")
             {
                 reasons.Add($"companion({f.FileName})");
                 continue;
